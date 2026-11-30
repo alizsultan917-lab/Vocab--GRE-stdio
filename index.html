@@ -1,0 +1,2677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!--
+  Content-Security-Policy notes:
+  - connect-src includes * because "AI Settings" lets the user point
+    the app at ANY server they choose (local Ollama/LM Studio on
+    localhost, or a hosted/cloud provider on an arbitrary domain).
+    A strict allowlist here would break that feature, so this is a
+    deliberate, informed tradeoff rather than an oversight — every
+    other directive stays as tight as the app allows.
+  - 'unsafe-inline' on style-src is only for the few inline style="..."
+    attributes already in this page (no inline <script> or inline
+    event handlers exist anywhere, so script-src has no such exception).
+  - media-src is explicit (matching img-src's pattern) because it has
+    no fallback to connect-src: without it, media-src silently inherits
+    default-src 'self', which blocks every <audio> load used by the
+    pronunciation feature (dictionary recording clips and the Google
+    Translate TTS fallback both live on other origins) — the browser
+    voice fallback still worked on devices with good local TTS voices,
+    which is why this went unnoticed for a while.
+  - script-src includes https://apis.google.com for the Google Picker
+    loader (apis.google.com/js/api.js), used by the map window's
+    "Browse Drive Folder" import. frame-src includes
+    https://docs.google.com, https://drive.google.com, and
+    https://content.googleapis.com because the Picker itself renders
+    in an iframe served from those origins, not from apis.google.com —
+    without these the Picker script loads but its window never appears.
+  - frame-src also includes https://www.youtube.com and
+    https://www.youtube-nocookie.com for the floating YouTube window
+    (youtube-window.js). Only YouTube's dedicated /embed/<id> player
+    endpoint is ever loaded there — YouTube's own watch/search pages
+    send X-Frame-Options: SAMEORIGIN and refuse to render in a frame
+    on any other origin regardless of what this CSP allows.
+  - script-src includes https://www.youtube.com because
+    youtube-window.js's mountPlayer() lazily injects
+    https://www.youtube.com/iframe_api the first time a video plays —
+    the official IFrame Player API script, needed so the window can
+    read real playback state (used today for the Loop toggle and the
+    play indicator, and by the richer player controls planned for the
+    ongoing YouTube Window upgrade). Without this the script tag is
+    silently blocked and the player falls back to a dead state.
+-->
+<meta http-equiv="Content-Security-Policy" content="
+  default-src 'self';
+  script-src 'self' https://cdnjs.cloudflare.com https://accounts.google.com https://apis.google.com https://www.youtube.com;
+  style-src 'self' https://fonts.googleapis.com 'unsafe-inline';
+  font-src 'self' https://fonts.gstatic.com;
+  img-src 'self' https: data: blob:;
+  media-src 'self' https: blob: data:;
+  connect-src *;
+  frame-src https://accounts.google.com https://docs.google.com https://drive.google.com https://content.googleapis.com https://www.youtube.com https://www.youtube-nocookie.com;
+  object-src 'none';
+  base-uri 'self';
+  form-action 'self';
+">
+<title>Literary Vocabulary Register</title>
+<meta name="description" content="Collect and revisit GRE and literary vocabulary with example sentences, focus hide/reveal study mode, adaptive recall quizzes, and friendly practice notifications.">
+<meta property="og:title" content="Literary Vocabulary Register">
+<meta property="og:description" content="Collect and revisit GRE and literary vocabulary with example sentences, focus hide/reveal study mode, adaptive recall quizzes, and friendly practice notifications.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Inter:wght@400;500;600;700&family=Kalam:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="wallpaper-enhancements.css">
+<link rel="stylesheet" href="map-window.css">
+<link rel="stylesheet" href="youtube-window.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<script src="https://apis.google.com/js/api.js" async defer></script>
+</head>
+<body>
+
+<!-- 🫧 Hidden SVG liquid distortion filter for Bubble Refraction — feTurbulence
+     generates an organic noise field, feDisplacementMap uses it to bend
+     whatever sits behind a filtered element, so glass surfaces refract like
+     real water/soap film instead of just blurring flat. Referenced via
+     url(#bubble-distortion) inside backdrop-filter in style.css, gated to
+     body.bubbly-mode.bubble-refraction-on. Zero-sized and aria-hidden since
+     it renders nothing on its own — it only exists to be pointed at. -->
+<svg class="svg-filters" aria-hidden="true" style="position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none;">
+  <filter id="bubble-distortion" x="-20%" y="-20%" width="140%" height="140%">
+    <feTurbulence
+      type="fractalNoise"
+      baseFrequency="0.015 0.02"
+      numOctaves="2"
+      result="noise" />
+    <feDisplacementMap
+      in="SourceGraphic"
+      in2="noise"
+      scale="12"
+      xChannelSelector="R"
+      yChannelSelector="G"
+      result="refracted" />
+    <feGaussianBlur in="refracted" stdDeviation="0.5" />
+  </filter>
+</svg>
+
+<!-- 🫧 Liquid Interface: ambient bubbles that drift up and grow/blur toward
+     the viewer, reinforcing the "coming out of the screen" 3D read. Empty
+     until script.js lazily fills it the first time Liquid Interface is
+     turned on; invisible (opacity:0) whenever bubbly-mode is off. -->
+<div id="bubble-field" class="bubble-field" aria-hidden="true"></div>
+
+<!-- 🐠 Cute swimming fish, same idea as #bubble-field: empty until
+     script.js fills it, hidden unless Liquid Interface AND the fish
+     master toggle are both on. Species can be individually shown/hidden
+     via body classes toggled from the Display panel — see style.css. -->
+<div id="fish-field" class="fish-field" aria-hidden="true"></div>
+
+<header class="site-header" id="site-header-bar">
+  <div class="header-inner">
+    <h1>Literary Vocabulary Register</h1>
+    <p class="subtitle">Collect and revisit the words that catch your eye while reading</p>
+  </div>
+
+  <div class="header-widgets">
+
+    <div id="audio-window-widget" class="storage-widget">
+      <button type="button" id="audio-window-toggle-btn" class="storage-toggle-btn" title="Audio Window: OFF" aria-pressed="false">
+        <span class="storage-icon">🎧</span>
+      </button>
+    </div>
+
+    <div id="map-window-widget" class="storage-widget">
+      <button type="button" id="map-window-toggle-btn" class="storage-toggle-btn" title="Map Window: OFF" aria-pressed="false">
+        <span class="storage-icon">🗺️</span>
+      </button>
+    </div>
+
+    <div id="youtube-window-widget" class="storage-widget">
+      <button type="button" id="youtube-window-toggle-btn" class="storage-toggle-btn" title="YouTube Window: OFF" aria-pressed="false" aria-label="Toggle YouTube window">
+        <!-- Modern YouTube "play button" logomark (red rounded rectangle,
+             white triangle) redrawn as inline SVG instead of the ▶️ emoji,
+             so it renders identically everywhere (no per-OS/browser emoji
+             font differences) and actually resembles the real brand mark
+             rather than a generic play glyph. Purely decorative — the
+             button's own title/aria-label carry the accessible name. -->
+        <svg class="storage-icon youtube-logo-icon" viewBox="0 0 28 20" aria-hidden="true" focusable="false">
+          <rect x="0.5" y="0.5" width="27" height="19" rx="6" fill="#FF0000" stroke="#CC0000" stroke-width="0.5"></rect>
+          <path d="M11.2 5.6 L19.6 10 L11.2 14.4 Z" fill="#FFFFFF"></path>
+        </svg>
+      </button>
+    </div>
+
+    <!-- AI provider picker (Gemini / ChatGPT / DeepSeek) — moved here from
+         the Add a Word form's <select>. Same spherical shape/size as every
+         other header icon; the icon shown is always the currently selected
+         provider's logo (see initAiProviderPicker() / applyAiProviderSelection()
+         in script.js), and choosing a different one here also updates the
+         "Fetch with AI" button's icon to match. -->
+    <div id="ai-provider-widget" class="storage-widget">
+      <button type="button" id="ai-provider-toggle-btn" class="storage-toggle-btn ai-provider-toggle-btn" title="AI provider" aria-haspopup="true" aria-expanded="false">
+        <span id="ai-provider-toggle-icon" class="storage-icon ai-provider-icon-slot"></span>
+      </button>
+      <div id="ai-provider-panel" class="storage-panel ai-provider-panel hidden">
+        <p class="storage-status">Pick which AI powers "Fetch with AI", "Search AI", and "Restart AI Tab".</p>
+        <div id="ai-provider-options" class="ai-provider-options"></div>
+      </div>
+    </div>
+
+    <div id="notepad-widget" class="storage-widget">
+      <button type="button" id="notepad-toggle-btn" class="storage-toggle-btn" title="Notepad: OFF" aria-pressed="false">
+        <!-- Hand-drawn little spiral notepad + heart sticker, redrawn as
+             inline SVG instead of the plain 📝 emoji (same reasoning as
+             the YouTube logomark above) so it reads as a cute, on-brand
+             illustration rather than a generic OS emoji, and renders
+             identically everywhere. Purely decorative — the button's own
+             title/aria-pressed carry the accessible state. -->
+        <svg class="storage-icon notepad-icon-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <circle cx="7" cy="3.2" r="1" fill="#9FC6EA"></circle>
+          <circle cx="10.5" cy="3.2" r="1" fill="#9FC6EA"></circle>
+          <circle cx="14" cy="3.2" r="1" fill="#9FC6EA"></circle>
+          <rect x="4" y="3.2" width="15" height="17.6" rx="2.5" fill="#FFF6E6" stroke="#E7B98A" stroke-width="1"></rect>
+          <line x1="7" y1="9.5" x2="16" y2="9.5" stroke="#8FB2D6" stroke-width="1.3" stroke-linecap="round"></line>
+          <line x1="7" y1="13" x2="16" y2="13" stroke="#8FB2D6" stroke-width="1.3" stroke-linecap="round"></line>
+          <line x1="7" y1="16.5" x2="12.5" y2="16.5" stroke="#8FB2D6" stroke-width="1.3" stroke-linecap="round"></line>
+          <path d="M17.4 15.9c-.75-.68-1.4-1.27-1.4-2.02 0-.6.48-1.08 1.08-1.08.36 0 .68.18.87.46.19-.28.51-.46.87-.46.6 0 1.08.48 1.08 1.08 0 .75-.65 1.34-1.4 2.02l-.55.5-.55-.5z" fill="#FF9FB2"></path>
+        </svg>
+      </button>
+    </div>
+
+    <div id="shortcuts-widget" class="storage-widget">
+      <button type="button" id="shortcuts-toggle-btn" class="storage-toggle-btn" title="Keyboard Shortcuts">
+        <span class="storage-icon">⌨️</span>
+      </button>
+    </div>
+
+    <!-- Opens the #prompt-sidebar (see below, near #settings-sidebar) —
+         edit/choose the same up-to-4 saved AI-lookup prompts as the
+         extension's toolbar popup, without leaving the app. -->
+    <div id="ai-prompt-widget" class="storage-widget">
+      <button type="button" id="ai-prompt-toggle-btn" class="storage-toggle-btn" title="AI Prompts">
+        <span class="storage-icon">🤖</span>
+      </button>
+    </div>
+
+    <div id="limits-widget" class="storage-widget">
+      <button type="button" id="limits-toggle-btn" class="storage-toggle-btn" title="Fetch limits">
+        <span class="storage-icon">⚙️</span>
+      </button>
+      <div id="limits-panel" class="storage-panel hidden">
+        <div class="limits-group">
+          <h4 class="limits-group-title">Volume &amp; Brightness</h4>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="app-volume-input">In-App Volume</label>
+              <span id="app-volume-value" class="slider-value">100%</span>
+            </div>
+            <input type="range" id="app-volume-input" min="0" max="100" step="1">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="app-brightness-input">In-App Brightness</label>
+              <span id="app-brightness-value" class="slider-value">100%</span>
+            </div>
+            <input type="range" id="app-brightness-input" min="50" max="150" step="5">
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Page Bar Layout</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Merge Page Bars into Single Bar</span>
+              <span class="bubbly-toggle-hint">On: one Page bar sets the whole range. Off: separate From Page / To Page bars — leave To Page blank to fill it in later for every pending word at once.</span>
+            </div>
+            <label class="switch" for="merge-page-bars-toggle">
+              <input type="checkbox" id="merge-page-bars-toggle" checked>
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Scrollbar</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Show Scrollbar</span>
+              <span class="bubbly-toggle-hint">Off hides the page scrollbar for a cleaner look — you can still scroll (mouse wheel, trackpad, arrow/space keys) exactly as before.</span>
+            </div>
+            <label class="switch" for="show-scrollbar-toggle">
+              <input type="checkbox" id="show-scrollbar-toggle" checked>
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Audio Window</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Hide Control Buttons</span>
+              <span class="bubbly-toggle-hint">On: hides the US/UK, Prev/Next, and Remove buttons in the 🎧 Audio Window so it shrinks to just the word and definition — handy if you drive it with keyboard hotkeys instead. Off shows all buttons as before.</span>
+            </div>
+            <label class="switch" for="hide-audio-window-controls-toggle">
+              <input type="checkbox" id="hide-audio-window-controls-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="vaw-pron-size-input">Pronunciation Text Size</label>
+              <span id="vaw-pron-size-value" class="slider-value">100%</span>
+            </div>
+            <input type="range" id="vaw-pron-size-input" min="10" max="200" step="5">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="vaw-def-size-input">Definition Text Size</label>
+              <span id="vaw-def-size-value" class="slider-value">100%</span>
+            </div>
+            <input type="range" id="vaw-def-size-input" min="10" max="200" step="5">
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">AI Search</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Auto-Submit AI Search</span>
+              <span class="bubbly-toggle-hint">On: pressing "Search AI" types the prompt into Gemini/ChatGPT/DeepSeek AND submits it for you automatically. Off: the prompt gets typed in but you'll need to press that tab's own Send button (or hit Enter) yourself before it replies.</span>
+            </div>
+            <label class="switch" for="auto-submit-ai-toggle">
+              <input type="checkbox" id="auto-submit-ai-toggle" checked>
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Add Word Form Buttons</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Hide All</span>
+              <span class="bubbly-toggle-hint">Hides Add Entry, Fetch with AI, AI Settings, Search AI, Restart AI Tab, and the Book Title field all at once. Turn this off to show/hide each one individually below.</span>
+            </div>
+            <label class="switch" for="hide-form-buttons-toggle">
+              <input type="checkbox" id="hide-form-buttons-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="form-buttons-visibility-list">
+            <label class="form-buttons-visibility-row">
+              <input type="checkbox" id="show-add-entry-btn-toggle" checked>
+              <span>Add Entry</span>
+            </label>
+            <label class="form-buttons-visibility-row">
+              <input type="checkbox" id="show-fetch-ai-btn-toggle" checked>
+              <span>Fetch with AI</span>
+            </label>
+            <label class="form-buttons-visibility-row">
+              <input type="checkbox" id="show-ai-settings-btn-toggle" checked>
+              <span>AI Settings</span>
+            </label>
+            <label class="form-buttons-visibility-row">
+              <input type="checkbox" id="show-search-gemini-btn-toggle" checked>
+              <span>Search AI</span>
+            </label>
+            <label class="form-buttons-visibility-row">
+              <input type="checkbox" id="show-restart-gemini-btn-toggle" checked>
+              <span>Restart AI Tab</span>
+            </label>
+            <label class="form-buttons-visibility-row">
+              <input type="checkbox" id="show-book-title-field-toggle" checked>
+              <span>Book Title</span>
+            </label>
+          </div>
+        </div>
+
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Definitions</h4>
+          <div class="limits-field-row">
+            <label for="system-def-limit-input">System (Dictionary)</label>
+            <input type="number" id="system-def-limit-input" min="0" max="10" step="1">
+          </div>
+          <div class="limits-field-row">
+            <label for="ai-def-limit-input">AI Context</label>
+            <input type="number" id="ai-def-limit-input" min="0" max="10" step="1">
+          </div>
+          <div class="limits-field-row">
+            <label for="manual-def-limit-input">Manual (Typed)</label>
+            <input type="number" id="manual-def-limit-input" min="0" max="10" step="1">
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Images</h4>
+          <div class="limits-field-row">
+            <label for="system-img-limit-input">System (Auto-Search)</label>
+            <input type="number" id="system-img-limit-input" min="0" max="10" step="1">
+          </div>
+          <div class="limits-field-row">
+            <label for="ai-img-limit-input">AI</label>
+            <input type="number" id="ai-img-limit-input" min="0" max="10" step="1">
+          </div>
+          <div class="limits-field-row">
+            <label for="manual-img-limit-input">Manual (Pasted/URL)</label>
+            <input type="number" id="manual-img-limit-input" min="0" max="10" step="1">
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">Layout &amp; Pronunciation</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Hide Section Tabs Bar</span>
+              <span class="bubbly-toggle-hint">On: hides the Words / Sentences / Quiz / GRE Pairs bar at the top.</span>
+            </div>
+            <label class="switch" for="hide-section-tabs-toggle">
+              <input type="checkbox" id="hide-section-tabs-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Hide Tone &amp; Nuance Color Guide</span>
+              <span class="bubbly-toggle-hint">On: hides the Tone &amp; Nuance Color Guide box at the top of GRE Pairs.</span>
+            </div>
+            <label class="switch" for="hide-pair-legend-toggle">
+              <input type="checkbox" id="hide-pair-legend-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Compact Pronunciation Section</span>
+              <span class="bubbly-toggle-hint">On: places US &amp; UK pronunciation side-by-side in a slim single row to save space.</span>
+            </div>
+            <label class="switch" for="compact-pronunciation-toggle">
+              <input type="checkbox" id="compact-pronunciation-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="limits-group">
+          <h4 class="limits-group-title">GRE Word Pairs &amp; Difficult Words</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Difficult Words Mode</span>
+              <span class="bubbly-toggle-hint">On: shows the Difficult Words section and owl difficult-mark buttons on words &amp; pairs. Off: hides them cleanly while preserving saved flags.</span>
+            </div>
+            <label class="switch" for="difficult-words-mode-toggle">
+              <input type="checkbox" id="difficult-words-mode-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Allow Single Word in GRE Pairs</span>
+              <span class="bubbly-toggle-hint">On: submitting the GRE Word Pair form with only one word entered saves it as a normal single word in your main register.</span>
+            </div>
+            <label class="switch" for="pair-allow-single-word-toggle">
+              <input type="checkbox" id="pair-allow-single-word-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="limits-select-row">
+            <label for="pair-shared-def-behavior-select">Single Definition Toggle After Save</label>
+            <select id="pair-shared-def-behavior-select">
+              <option value="remember">Remember previous setting</option>
+              <option value="always-off">Always turn OFF after saving</option>
+              <option value="always-on">Always turn ON after saving</option>
+            </select>
+            <span class="bubbly-toggle-hint">Controls whether "Single definition for both words" stays as you left it or resets ON/OFF each time you save a pair.</span>
+          </div>
+
+          <div class="slider-field-row" style="margin-top:0.6rem;">
+            <div class="slider-field-label">
+              <label for="pair-shared-sat-input">Shared Def Color Saturation</label>
+              <span id="pair-shared-sat-value" class="slider-value">75%</span>
+            </div>
+            <input type="range" id="pair-shared-sat-input" min="0" max="100" step="5">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="pair-shared-tint-input">Shared Def Background Tint</label>
+              <span id="pair-shared-tint-value" class="slider-value">10%</span>
+            </div>
+            <input type="range" id="pair-shared-tint-input" min="0" max="50" step="2">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="pair-shared-border-input">Shared Def Border Opacity</label>
+              <span id="pair-shared-border-value" class="slider-value">85%</span>
+            </div>
+            <input type="range" id="pair-shared-border-input" min="0" max="100" step="5">
+          </div>
+        </div>
+
+        <p class="storage-sync-hint">Changes apply immediately to your register below — 0 (off) to 10 each.</p>
+      </div>
+    </div>
+
+    <div id="display-widget" class="storage-widget">
+      <button type="button" id="display-toggle-btn" class="storage-toggle-btn" title="Display settings">
+        <span class="storage-icon">🔍</span>
+      </button>
+      <div id="display-panel" class="storage-panel hidden">
+        <p class="storage-status">Resize things to your liking — saved on this device.</p>
+
+        <div class="bubbly-toggle-row">
+          <div class="bubbly-toggle-label">
+            <span class="bubbly-toggle-title">🫧 Liquid Interface</span>
+            <span class="bubbly-toggle-hint">Glossy, bubbly buttons &amp; panels</span>
+          </div>
+          <label class="switch" for="bubbly-mode-toggle">
+            <input type="checkbox" id="bubbly-mode-toggle">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
+
+        <div id="glass-controls" class="glass-controls hidden">
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="glass-transparency-input">Glass transparency</label>
+              <span id="glass-transparency-value" class="slider-value">70%</span>
+            </div>
+            <input type="range" id="glass-transparency-input" min="0" max="100" step="5">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="glass-blur-input">Blur intensity</label>
+              <span id="glass-blur-value" class="slider-value">20px</span>
+            </div>
+            <input type="range" id="glass-blur-input" min="0" max="40" step="2">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="glass-tint-input">Tint strength</label>
+              <span id="glass-tint-value" class="slider-value">50%</span>
+            </div>
+            <input type="range" id="glass-tint-input" min="0" max="100" step="5">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="panel-whiteness-main-input">Main panel whiteness</label>
+              <span id="panel-whiteness-main-value" class="slider-value">0%</span>
+            </div>
+            <input type="range" id="panel-whiteness-main-input" min="0" max="100" step="5">
+            <p class="storage-sync-hint">Adds a white backing behind text on top-level panels (like the Add a Word card) so it stays readable over busy wallpapers — doesn't affect buttons.</p>
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="panel-whiteness-sub-input">Sub-panel whiteness</label>
+              <span id="panel-whiteness-sub-value" class="slider-value">0%</span>
+            </div>
+            <input type="range" id="panel-whiteness-sub-input" min="0" max="100" step="5">
+            <p class="storage-sync-hint">Same, but for the smaller panels nested inside a card (like the pronunciation box).</p>
+          </div>
+
+          <hr class="storage-divider">
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🫧 Ultra-Realistic Bubble Refraction</span>
+              <span class="bubbly-toggle-hint">Adds light-bending highlights &amp; sheen to bubbles</span>
+            </div>
+            <label class="switch" for="bubble-refraction-toggle">
+              <input type="checkbox" id="bubble-refraction-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🔘 Button Wiggle</span>
+              <span class="bubbly-toggle-hint">Membrane sway on buttons when hovered/pressed</span>
+            </div>
+            <label class="switch" for="button-wiggle-toggle">
+              <input type="checkbox" id="button-wiggle-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🪟 Panel Wiggle</span>
+              <span class="bubbly-toggle-hint">Membrane sway on cards &amp; panels when hovered</span>
+            </div>
+            <label class="switch" for="panel-wiggle-toggle">
+              <input type="checkbox" id="panel-wiggle-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="bubble-tension-input">Surface tension elasticity</label>
+              <span id="bubble-tension-value" class="slider-value">50%</span>
+            </div>
+            <input type="range" id="bubble-tension-input" min="0" max="100" step="5">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="bubble-specular-input">Specular reflection intensity</label>
+              <span id="bubble-specular-value" class="slider-value">75%</span>
+            </div>
+            <input type="range" id="bubble-specular-input" min="0" max="100" step="5">
+          </div>
+
+          <hr class="storage-divider">
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🫧 Moving bubbles</span>
+              <span class="bubbly-toggle-hint">Ambient rising-bubble animation</span>
+            </div>
+            <label class="switch" for="bubble-mode-toggle">
+              <input type="checkbox" id="bubble-mode-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <hr class="storage-divider">
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🐠 Swimming fish</span>
+              <span class="bubbly-toggle-hint">Interactive marine ecosystem with physics &amp; sharks</span>
+            </div>
+            <label class="switch" for="fish-mode-toggle">
+              <input type="checkbox" id="fish-mode-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div id="fish-species-controls" class="fish-species-controls">
+            <label class="fish-species-check">
+              <input type="checkbox" id="fish-species-clownfish" data-species="clownfish">
+              <span>🟠 Clownfish</span>
+            </label>
+            <label class="fish-species-check">
+              <input type="checkbox" id="fish-species-betta" data-species="betta">
+              <span>🔵 Betta</span>
+            </label>
+            <label class="fish-species-check">
+              <input type="checkbox" id="fish-species-angelfish" data-species="angelfish">
+              <span>⚪ Angelfish</span>
+            </label>
+            <label class="fish-species-check">
+              <input type="checkbox" id="fish-species-guppy" data-species="guppy">
+              <span>🌈 Guppy</span>
+            </label>
+            <label class="fish-species-check">
+              <input type="checkbox" id="fish-species-pufferfish" data-species="pufferfish">
+              <span>🟡 Pufferfish</span>
+            </label>
+          </div>
+
+          <div class="fish-shark-controls">
+            <button type="button" id="add-shark-btn" class="btn btn-secondary btn-small">🦈 Add Shark</button>
+            <button type="button" id="remove-shark-btn" class="btn btn-secondary btn-small">Remove Shark</button>
+          </div>
+
+          <div id="shark-variant-controls" class="fish-species-controls shark-variant-controls">
+            <label class="fish-species-check">
+              <input type="checkbox" id="shark-variant-reef" data-variant="reef">
+              <span>🔵 Reef shark</span>
+            </label>
+            <label class="fish-species-check">
+              <input type="checkbox" id="shark-variant-tiger" data-variant="tiger">
+              <span>🟤 Tiger shark</span>
+            </label>
+            <label class="fish-species-check">
+              <input type="checkbox" id="shark-variant-shadow" data-variant="shadow">
+              <span>⚫ Shadow shark</span>
+            </label>
+          </div>
+        </div>
+
+        <hr class="storage-divider">
+
+        <div class="slider-field-row">
+          <div class="slider-field-label">
+            <label for="search-width-input">Search bar width</label>
+            <span id="search-width-value" class="slider-value">220px</span>
+          </div>
+          <input type="range" id="search-width-input" min="140" max="640" step="10">
+        </div>
+
+        <div class="slider-field-row">
+          <div class="slider-field-label">
+            <label for="def-text-size-input">Definition text size</label>
+            <span id="def-text-size-value" class="slider-value">100%</span>
+          </div>
+          <input type="range" id="def-text-size-input" min="75" max="160" step="5">
+        </div>
+
+        <div class="slider-field-row">
+          <div class="slider-field-label">
+            <label for="img-thumb-size-input">Image size (to select)</label>
+            <span id="img-thumb-size-value" class="slider-value">150px</span>
+          </div>
+          <input type="range" id="img-thumb-size-input" min="80" max="320" step="10">
+        </div>
+
+        <hr class="storage-divider">
+
+        <div class="wallpaper-section">
+          <div class="bubbly-toggle-label">
+            <span class="bubbly-toggle-title">🖼️ Wallpaper</span>
+            <span class="bubbly-toggle-hint">Personalize the background behind your register</span>
+          </div>
+
+          <div class="wallpaper-preview-row">
+            <div id="wallpaper-preview" class="wallpaper-preview" aria-hidden="true"></div>
+            <div class="wallpaper-preview-actions">
+              <button type="button" id="choose-wallpaper-btn" class="btn btn-secondary btn-small">Choose Image…</button>
+              <button type="button" id="choose-wallpaper-folder-btn" class="btn btn-secondary btn-small">Choose Folder…</button>
+              <button type="button" id="remove-wallpaper-btn" class="btn btn-secondary btn-small">Reset to Default</button>
+            </div>
+          </div>
+          <input type="file" id="wallpaper-file-input" accept="image/*" class="hidden">
+          <input type="file" id="wallpaper-folder-fallback-input" webkitdirectory multiple class="hidden">
+          <p id="wallpaper-status" class="storage-sync-hint">Default background — no wallpaper set.</p>
+          <p id="wallpaper-folder-status" class="storage-sync-hint hidden"></p>
+          <div id="wallpaper-folder-grid" class="wallpaper-folder-grid hidden" aria-label="Wallpaper folder photos"></div>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🎨 Smart Color-Extraction</span>
+              <span class="bubbly-toggle-hint">Pull buttons, highlights &amp; focus borders from your wallpaper's dominant color</span>
+            </div>
+            <label class="switch" for="smart-accent-toggle">
+              <input type="checkbox" id="smart-accent-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+          <p id="smart-accent-status" class="storage-sync-hint hidden"></p>
+
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">🌈 Custom Accent Color</span>
+              <span class="bubbly-toggle-hint">Pick your own color for buttons, highlights &amp; borders across the whole app</span>
+            </div>
+            <label class="switch" for="custom-accent-toggle">
+              <input type="checkbox" id="custom-accent-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+
+          <div id="custom-accent-controls" class="custom-accent-controls">
+            <div class="accent-wheel-row">
+              <div class="accent-wheel-wrap">
+                <canvas id="accent-wheel-canvas" width="168" height="168" class="accent-wheel-canvas"
+                        tabindex="0" role="application"
+                        aria-label="Accent color wheel. Click or drag to pick a hue and saturation, or use arrow keys — left and right change hue, up and down change saturation."></canvas>
+                <div id="accent-wheel-thumb" class="accent-wheel-thumb" aria-hidden="true"></div>
+              </div>
+              <div class="accent-wheel-side">
+                <div id="accent-color-swatch" class="accent-color-swatch" aria-hidden="true"></div>
+                <input type="text" id="accent-hex-input" class="accent-hex-input" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Accent color hex code">
+                <div class="slider-field-row accent-lightness-row">
+                  <div class="slider-field-label">
+                    <label for="accent-lightness-input">Lightness</label>
+                    <span id="accent-lightness-value" class="slider-value">50%</span>
+                  </div>
+                  <input type="range" id="accent-lightness-input" min="10" max="90" step="1">
+                </div>
+                <button type="button" id="reset-custom-accent-btn" class="btn btn-secondary btn-small">Reset to Automatic</button>
+              </div>
+            </div>
+            <p id="custom-accent-status" class="storage-sync-hint">Pick a hue on the wheel, then fine-tune lightness — it'll switch on above as soon as you do.</p>
+
+            <div class="accent-scope-section">
+              <p class="accent-scope-title">🖌️ Apply Custom Color To</p>
+              <p class="storage-sync-hint">Tick the parts of the app you want tinted with the color above — leave the rest unticked to keep them as they are.</p>
+              <div class="accent-scope-grid" id="accent-scope-grid">
+                <label class="accent-scope-check" title="Top title bar background & glow">
+                  <input type="checkbox" id="accent-scope-header-toggle" data-scope="header">
+                  <span>Header Bar</span>
+                </label>
+                <label class="accent-scope-check" title="&quot;Add a Word&quot; and other card titles">
+                  <input type="checkbox" id="accent-scope-headings-toggle" data-scope="headings">
+                  <span>Card Headings</span>
+                </label>
+                <label class="accent-scope-check" title="Word, Page, Pronunciation, Definitions, Related Images">
+                  <input type="checkbox" id="accent-scope-labels-toggle" data-scope="labels">
+                  <span>Field &amp; Section Labels</span>
+                </label>
+                <label class="accent-scope-check" title="Definitions &amp; Images select-all links">
+                  <input type="checkbox" id="accent-scope-links-toggle" data-scope="links">
+                  <span>"All / None" Links</span>
+                </label>
+                <label class="accent-scope-check" title="The US / UK pronunciation pills">
+                  <input type="checkbox" id="accent-scope-badges-toggle" data-scope="badges">
+                  <span>Pronunciation Badges</span>
+                </label>
+                <label class="accent-scope-check" title="Add Entry, Save Changes, and other primary buttons">
+                  <input type="checkbox" id="accent-scope-buttons-toggle" data-scope="buttons">
+                  <span>Primary Buttons</span>
+                </label>
+                <label class="accent-scope-check" title="The Fetch with AI button">
+                  <input type="checkbox" id="accent-scope-ai-button-toggle" data-scope="ai-button">
+                  <span>"Fetch with AI" Button</span>
+                </label>
+                <label class="accent-scope-check" title="The small Add buttons next to manual definition/image entry">
+                  <input type="checkbox" id="accent-scope-add-buttons-toggle" data-scope="add-buttons">
+                  <span>Small "Add" Buttons</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="def-legibility-input">👁️ Unselected definition legibility</label>
+              <span id="def-legibility-value" class="slider-value">80%</span>
+            </div>
+            <input type="range" id="def-legibility-input" min="30" max="100" step="5">
+          </div>
+
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="wallpaper-dim-input">Wallpaper dimming</label>
+              <span id="wallpaper-dim-value" class="slider-value">45%</span>
+            </div>
+            <input type="range" id="wallpaper-dim-input" min="0" max="85" step="5">
+          </div>
+
+          <div class="slider-field-row">
+            <div class="slider-field-label">
+              <label for="wallpaper-blur-input">Wallpaper blur</label>
+              <span id="wallpaper-blur-value" class="slider-value">0px</span>
+            </div>
+            <input type="range" id="wallpaper-blur-input" min="0" max="20" step="1">
+          </div>
+        </div>
+
+        <div class="storage-panel-actions">
+          <button type="button" id="reset-display-btn" class="btn btn-secondary btn-small">Reset to Defaults</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="customize-widget" class="storage-widget">
+      <button type="button" id="customize-toggle-btn" class="storage-toggle-btn" title="Customize layout">
+        <span class="storage-icon">🎛️</span>
+      </button>
+      <div id="customize-panel" class="storage-panel hidden">
+        <p class="storage-status">Turn on Free Placement, then use the small "⠿ Drag" badge to move any control — including the Definitions panel, the Related Images panel, and the toolbar bars — anywhere on the page, or the round corner badge to resize it. Click "Lock Layout" (or press Esc) when you're done to lock everything in place. Your layout is remembered on this device.</p>
+        <div class="storage-panel-actions">
+          <button type="button" id="customize-mode-btn" class="btn btn-secondary btn-small">✥ Enable Free Placement</button>
+        </div>
+        <div class="storage-panel-actions">
+          <button type="button" id="reset-layout-btn" class="btn btn-secondary btn-small">Reset Layout</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="storage-widget" class="storage-widget">
+      <button type="button" id="storage-toggle-btn" class="storage-toggle-btn" title="Storage settings">
+        <span id="storage-icon" class="storage-icon">💾</span>
+      </button>
+      <div id="storage-panel" class="storage-panel hidden">
+        <p id="storage-status" class="storage-status">Checking storage…</p>
+        <div class="storage-panel-actions">
+          <button type="button" id="choose-folder-btn" class="btn btn-secondary btn-small hidden">Choose Folder</button>
+          <button type="button" id="reconnect-folder-btn" class="btn btn-secondary btn-small hidden">Reconnect Folder</button>
+        </div>
+
+        <hr class="storage-divider">
+
+        <p id="cloud-status" class="storage-status">Not connected to Google Drive.</p>
+        <div class="origin-row">
+          <span class="origin-label">Authorized origin needed:</span>
+          <code id="origin-value" class="origin-value"></code>
+          <button type="button" id="copy-origin-btn" class="link-btn" title="Copy this origin">Copy</button>
+        </div>
+        <div class="storage-panel-actions">
+          <button type="button" id="connect-drive-btn" class="btn btn-secondary btn-small">Connect Google Drive</button>
+          <button type="button" id="disconnect-drive-btn" class="btn btn-secondary btn-small hidden">Disconnect</button>
+        </div>
+        <button type="button" id="change-client-id-btn" class="link-btn key-link-btn">Change Client ID</button>
+
+        <div id="sync-both-row" class="storage-sync-options hidden">
+          <p class="storage-sync-hint">Both connected — save entries to:</p>
+          <label class="storage-check-row"><input type="checkbox" id="sync-local-checkbox" checked><span>Local folder</span></label>
+          <label class="storage-check-row"><input type="checkbox" id="sync-cloud-checkbox" checked><span>Google Drive</span></label>
+        </div>
+
+        <div id="sync-direction-row" class="storage-sync-options">
+          <hr class="storage-divider">
+          <p class="storage-sync-hint">If your local words and Google Drive ever disagree, which one should win?</p>
+          <label class="storage-check-row"><input type="radio" name="sync-direction" id="sync-direction-local-radio"><span>💻 This device overwrites Google Drive</span></label>
+          <label class="storage-check-row"><input type="radio" name="sync-direction" id="sync-direction-drive-radio"><span>☁️ Google Drive overwrites this device</span></label>
+          <p class="storage-sync-hint">Saved automatically — applied every time without asking again. Change it here anytime (requires typing a confirmation phrase).</p>
+          <div class="storage-panel-actions">
+            <button type="button" id="sync-now-btn" class="btn btn-secondary btn-small">Sync Now</button>
+          </div>
+        </div>
+
+        <hr class="storage-divider">
+
+        <p class="storage-status"><strong>Automatic Backup</strong></p>
+        <p id="auto-backup-status" class="storage-status">Checking backup status…</p>
+        <div class="storage-panel-actions">
+          <button type="button" id="choose-backup-folder-btn" class="btn btn-secondary btn-small">Choose Backup Folder</button>
+        </div>
+
+        <label class="storage-sync-hint" for="auto-backup-frequency-select">Frequency</label>
+        <select id="auto-backup-frequency-select"></select>
+
+        <p id="auto-backup-last-success" class="storage-sync-hint">Last Successful Backup: never</p>
+        <p id="auto-backup-last-count" class="storage-sync-hint">Entries in Last Backup: —</p>
+
+        <label class="storage-sync-hint" for="auto-backup-retention-select">Retention</label>
+        <select id="auto-backup-retention-select"></select>
+
+        <div class="storage-panel-actions">
+          <button type="button" id="backup-now-btn" class="btn btn-secondary btn-small">Back Up Now</button>
+          <button type="button" id="restore-backup-btn" class="btn btn-secondary btn-small">Restore Backup</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="performance-widget" class="storage-widget">
+      <button type="button" id="performance-toggle-btn" class="storage-toggle-btn" title="App performance">
+        <span class="storage-icon">📊</span>
+      </button>
+      <div id="performance-panel" class="storage-panel perf-panel hidden">
+        <div class="perf-score-row">
+          <div id="perf-score-ring" class="perf-score-ring" data-tone="good">
+            <span id="perf-score-value">--</span>
+          </div>
+          <div class="perf-score-info">
+            <span id="perf-score-label" class="perf-score-label">Checking…</span>
+            <span class="perf-score-hint">Overall app health, updated live</span>
+          </div>
+        </div>
+
+        <div class="perf-simple-grid">
+          <div class="perf-simple-stat">
+            <span id="perf-fps-value" class="perf-simple-value">--</span>
+            <span class="perf-simple-key">FPS</span>
+          </div>
+          <div class="perf-simple-stat">
+            <span id="perf-mem-value" class="perf-simple-value">--</span>
+            <span class="perf-simple-key">Memory</span>
+          </div>
+          <div class="perf-simple-stat">
+            <span id="perf-storage-value" class="perf-simple-value">--</span>
+            <span class="perf-simple-key">Storage</span>
+          </div>
+          <div class="perf-simple-stat">
+            <span id="perf-uptime-value" class="perf-simple-value">--</span>
+            <span class="perf-simple-key">Session</span>
+          </div>
+        </div>
+
+        <hr class="storage-divider">
+
+        <button type="button" id="perf-detail-toggle-btn" class="link-btn perf-detail-toggle">Show Detailed Report ▾</button>
+
+        <div id="perf-detail-body" class="perf-detail-body hidden">
+          <p class="storage-status">Real, measured processing time — not an estimate — broken down by feature, over the last ~20 seconds.</p>
+
+          <h4 class="limits-group-title">Time by Feature</h4>
+          <table class="perf-table" id="perf-feature-table">
+            <thead><tr><th>Feature</th><th>Calls</th><th>Avg</th><th>Share</th></tr></thead>
+            <tbody id="perf-feature-tbody"></tbody>
+          </table>
+
+          <h4 class="limits-group-title">Frame Timing</h4>
+          <div id="perf-frame-detail" class="perf-detail-lines"></div>
+
+          <h4 class="limits-group-title">Network</h4>
+          <div id="perf-network-detail" class="perf-detail-lines"></div>
+
+          <h4 class="limits-group-title">System</h4>
+          <div id="perf-system-detail" class="perf-detail-lines"></div>
+
+          <div class="storage-panel-actions">
+            <button type="button" id="perf-reset-btn" class="btn btn-secondary btn-small">Reset Stats</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</header>
+
+<!-- KEYBOARD SHORTCUTS SIDEBAR (a Gemini-inspired sliding panel — the name is just about the visual style, unrelated to the AI Bridge).
+     Rows are rendered by script.js from a single SHORTCUT_FIELDS config
+     array — see the "CUSTOMIZABLE KEYBOARD SHORTCUT SYSTEM" block near
+     the end of script.js. -->
+<div id="settings-sidebar-backdrop" class="settings-sidebar-backdrop"></div>
+<aside id="settings-sidebar" class="settings-sidebar" aria-hidden="true">
+  <div class="settings-sidebar-header">
+    <h2>⌨️ Keyboard Shortcuts</h2>
+    <button type="button" id="settings-sidebar-close-btn" class="icon-btn" title="Close">✕</button>
+  </div>
+  <p class="settings-sidebar-hint">
+    Click any key field below, then press the new key you want to assign — or hold
+    <strong>two keys down together</strong> to map a simultaneous two-key combo instead
+    (release either key to confirm the capture). Hold your
+    <strong>Pass-Through Modifier</strong> while pressing a mapped key to type its
+    character literally instead of triggering the shortcut.
+  </p>
+  <div id="shortcut-fields-list" class="shortcut-fields-list"></div>
+  <div class="settings-sidebar-footer">
+    <button type="button" id="shortcuts-reset-btn" class="btn btn-secondary btn-small">Reset to Defaults</button>
+  </div>
+</aside>
+
+<!-- "🤖 AI Prompts" sidebar — view/edit/choose the same up-to-4 saved
+     AI-lookup prompt variants as the extension's toolbar popup
+     (popup.html), from inside the app itself. Talks to background.js's
+     shared vocabBridge_promptSlots/_activePromptIndex storage through
+     bridge-app.js's PROMPT_SLOTS_REQUEST/_RESPONSE relay — see the
+     "PROMPT SLOT SIDEBAR" block near the end of script.js. Reuses the
+     same .settings-sidebar shell/slide-in as the Keyboard Shortcuts
+     sidebar above (own #prompt-sidebar-backdrop/#prompt-sidebar ids so
+     the two can open independently). -->
+<div id="prompt-sidebar-backdrop" class="settings-sidebar-backdrop"></div>
+<aside id="prompt-sidebar" class="settings-sidebar" aria-hidden="true">
+  <div class="settings-sidebar-header">
+    <h2>🤖 AI Prompts</h2>
+    <button type="button" id="prompt-sidebar-close-btn" class="icon-btn" title="Close">✕</button>
+  </div>
+  <p class="settings-sidebar-hint">
+    Keep up to 4 prompt variants saved at once — pick a tab to view/edit one, then hit
+    <strong>Use this prompt</strong> to make it the one sent on your next search. The other
+    three stay saved untouched. This same prompt is sent to whichever AI you pick above —
+    Gemini, ChatGPT, or DeepSeek — so you only ever need to maintain it in one place. Use
+    <code>{word}</code> for the searched word and <code>{book}</code> for the book title —
+    both get swapped in automatically. Keep the reply as one line with two <code>|</code>
+    separators (definition, then US pronunciation, then UK pronunciation) — that's how the
+    extension pulls the pronunciations out. Requires the extension to be installed.
+  </p>
+  <div id="prompt-tabs-list" class="prompt-tabs-list"></div>
+  <input id="prompt-slot-name" class="prompt-slot-name-input" type="text" maxlength="40" placeholder="Prompt name" />
+  <textarea id="prompt-slot-text" class="prompt-slot-textarea" rows="10"></textarea>
+  <div class="settings-sidebar-footer prompt-sidebar-footer">
+    <div class="prompt-footer-row">
+      <button type="button" id="prompt-reset-btn" class="btn btn-secondary btn-small">Reset to default</button>
+      <button type="button" id="prompt-save-btn" class="btn btn-primary btn-small">Save</button>
+    </div>
+    <button type="button" id="prompt-load-gre-btn" class="btn btn-secondary btn-small prompt-use-btn">⚖️ Load GRE Pair Coach Prompt</button>
+    <button type="button" id="prompt-use-btn" class="btn btn-secondary btn-small prompt-use-btn">Use this prompt</button>
+    <div id="prompt-active-badge" class="prompt-active-badge"></div>
+    <div id="prompt-status" class="prompt-status"></div>
+  </div>
+</aside>
+
+<main class="container">
+
+  <!-- SECTION NAVIGATION (Words / Sentences / Quiz) -->
+  <nav id="section-nav" class="card section-nav" role="tablist" aria-label="Study sections">
+    <button type="button" id="nav-tab-words" class="section-tab-btn active" role="tab" aria-selected="true" data-section="words">
+      <span class="section-tab-icon" aria-hidden="true">📖</span>
+      <span class="section-tab-label">Words</span>
+    </button>
+    <button type="button" id="nav-tab-sentences" class="section-tab-btn" role="tab" aria-selected="false" data-section="sentences">
+      <span class="section-tab-icon" aria-hidden="true">✍️</span>
+      <span class="section-tab-label">Sentences</span>
+      <span id="nav-sentences-count" class="section-tab-badge">0</span>
+    </button>
+    <button type="button" id="nav-tab-quiz" class="section-tab-btn" role="tab" aria-selected="false" data-section="quiz">
+      <span class="section-tab-icon" aria-hidden="true">🧠</span>
+      <span class="section-tab-label">Quiz</span>
+      <span id="nav-quiz-due-count" class="section-tab-badge">0</span>
+    </button>
+    <button type="button" id="nav-tab-pairs" class="section-tab-btn" role="tab" aria-selected="false" data-section="pairs">
+      <span class="section-tab-icon" aria-hidden="true">⚖️</span>
+      <span class="section-tab-label">GRE Pairs</span>
+      <span id="nav-pairs-count" class="section-tab-badge">0</span>
+    </button>
+    <button type="button" id="nav-tab-difficult" class="section-tab-btn hidden" role="tab" aria-selected="false" data-section="difficult">
+      <span class="section-tab-icon difficult-tab-owl-icon" aria-hidden="true">🦉</span>
+      <span class="section-tab-label">Difficult</span>
+      <span id="nav-difficult-count" class="section-tab-badge">0</span>
+    </button>
+  </nav>
+
+  <!-- ADD ENTRY FORM -->
+  <section class="card form-card" id="form-card">
+    <h2>Add a Word</h2>
+    <form id="entry-form" autocomplete="off">
+      <div class="form-layout">
+
+        <!-- LEFT: word identity + pronunciation -->
+        <div class="form-left">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="word-input">Word</label>
+              <input type="text" id="word-input" required placeholder="e.g. Ephemeral">
+            </div>
+            <div class="form-group form-group-narrow" id="page-input-wrap">
+              <div class="page-bar-group" id="page-single-group">
+                <label for="page-input">Page</label>
+                <input type="text" id="page-input" inputmode="numeric" placeholder="42 or 450-470" title="A single page (42) or a page range (450-470)">
+              </div>
+              <div class="page-bar-group hidden" id="page-dual-group">
+                <div class="page-dual-row">
+                  <div class="page-dual-field">
+                    <label for="page-start-input">From Page</label>
+                    <input type="text" id="page-start-input" inputmode="numeric" placeholder="42">
+                  </div>
+                  <div class="page-dual-field">
+                    <label for="page-end-input">To Page</label>
+                    <input type="text" id="page-end-input" inputmode="numeric" placeholder="(fill in later)" title="Leave blank to save as pending. Typing a value here and adding an entry fills it into every pending word saved so far.">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- PRONUNCIATION -->
+          <div class="form-group">
+            <label>Pronunciation</label>
+            <div id="pronunciation-panel" class="pronunciation-panel">
+              <div class="pron-row">
+                <span class="pron-accent">US</span>
+                <span id="pron-us-text" class="pron-text">—</span>
+                <button type="button" id="pron-us-btn" class="icon-btn pron-play-btn" title="Play American pronunciation">🔊</button>
+              </div>
+              <div class="pron-row">
+                <span class="pron-accent">UK</span>
+                <span id="pron-uk-text" class="pron-text">—</span>
+                <button type="button" id="pron-uk-btn" class="icon-btn pron-play-btn" title="Play British pronunciation">🔊</button>
+              </div>
+            </div>
+
+            <!-- Any stray link an AI reply drops (a citation/source URL that
+                 slipped past the extension's own scrubbing, or accidentally
+                 ends up glued onto the pronunciation) lands here instead of
+                 inside the US/UK pronunciation text above. Purely a
+                 convenience for you to click through and check the source —
+                 it is never part of the saved entry (see resetFormPendingState()
+                 in script.js) and disappears the moment the word changes or
+                 the entry is added/discarded. -->
+            <div id="ai-source-link-bar" class="ai-source-link-bar hidden">
+              <span class="ai-source-link-icon" aria-hidden="true">🔗</span>
+              <a id="ai-source-link-anchor" class="ai-source-link-text" href="#" target="_blank" rel="noopener noreferrer">—</a>
+              <button type="button" id="ai-source-link-dismiss" class="icon-btn ai-source-link-dismiss" title="Dismiss this link — it isn't saved with the entry either way">✕</button>
+            </div>
+          </div>
+
+          <button type="submit" id="entry-form-submit-btn" class="btn btn-primary btn-submit">Add Entry</button>
+
+          <div class="ai-fetch-row">
+            <button type="button" id="ai-fetch-btn" class="btn btn-ai">
+              <span class="ai-fetch-icon" id="ai-fetch-icon"></span> <span id="ai-fetch-btn-label">Fetch with AI</span>
+            </button>
+            <button type="button" id="ai-settings-btn" class="link-btn key-link-btn" title="Configure your local/cloud AI settings">AI Settings</button>
+            <button type="button" id="search-gemini-btn" class="btn btn-gemini" title="Opens the selected AI in another tab and searches this word (requires the AI Bridge extension)">
+              <span class="gemini-btn-icon" id="search-ai-icon"></span> <span class="gemini-btn-label">Search AI</span>
+            </button>
+            <button type="button" id="restart-gemini-tab-btn" class="btn btn-gemini" title="Closes the current tab for the selected AI (if one is open) and opens a fresh one (requires the AI Bridge extension)">
+              <span class="gemini-btn-icon">🔄</span> <span class="gemini-btn-label">Restart AI Tab</span>
+            </button>
+          </div>
+          <span id="ai-fetch-status" class="ai-fetch-status hidden"></span>
+          <span id="vaw-pending-tag" class="tag tag-manual hidden" title="This word will also be saved into the 🎧 Audio Window when you click Add Entry">🎧 Will also save to Audio Window</span>
+
+          <!-- Book title lives here, right beside the action buttons -->
+          <div class="form-group" id="book-title-form-group">
+            <label for="book-input">Book Title</label>
+            <input type="text" id="book-input" required placeholder="e.g. The Great Gatsby" list="book-suggestions">
+            <datalist id="book-suggestions"></datalist>
+          </div>
+        </div>
+
+        <!-- RIGHT: definitions + images, each internally scrollable so the
+             whole form stays on screen regardless of how many come back -->
+        <div class="form-right">
+          <!-- DEFINITIONS -->
+          <div class="form-group">
+            <div class="def-label-row">
+              <label>Definitions</label>
+              <span id="ai-loading-tag" class="tag tag-loading hidden">Looking up…</span>
+              <span id="context-loading-tag" class="tag tag-loading hidden">Asking AI…</span>
+              <span id="manual-mode-tag" class="tag tag-manual hidden">No match — add manually</span>
+              <span class="select-links">
+                <button type="button" class="link-btn" id="def-select-all-btn">All</button>
+                <button type="button" class="link-btn" id="def-select-none-btn">None</button>
+              </span>
+            </div>
+
+            <div id="definitions-list" class="definitions-list scroll-panel"></div>
+
+            <div class="manual-add-row">
+              <textarea id="definition-input" rows="2" placeholder="Write your own definition and press Enter…"></textarea>
+              <button type="button" id="add-definition-btn" class="btn btn-secondary btn-small">Add</button>
+            </div>
+          </div>
+
+          <!-- SENTENCES -->
+          <div class="form-group">
+            <div class="def-label-row">
+              <label>Example Sentences</label>
+              <span class="select-links">
+                <button type="button" class="link-btn" id="sent-select-all-btn">All</button>
+                <button type="button" class="link-btn" id="sent-select-none-btn">None</button>
+              </span>
+            </div>
+
+            <div id="sentences-list" class="definitions-list scroll-panel"></div>
+
+            <div class="manual-add-row">
+              <textarea id="sentence-input" rows="2" placeholder="Write an example sentence and press Enter…"></textarea>
+              <button type="button" id="add-sentence-btn" class="btn btn-secondary btn-small">Add</button>
+            </div>
+          </div>
+
+          <!-- IMAGES -->
+          <div class="form-group">
+            <div class="def-label-row">
+              <label>Related Images</label>
+              <span id="image-loading-tag" class="tag tag-loading hidden">Searching…</span>
+              <span class="select-links">
+                <button type="button" class="link-btn" id="img-select-all-btn">All</button>
+                <button type="button" class="link-btn" id="img-select-none-btn">None</button>
+              </span>
+            </div>
+
+            <div id="images-gallery" class="images-gallery scroll-panel"></div>
+
+            <div class="manual-add-row">
+              <input type="url" id="image-url-input" placeholder="Paste an image URL, or paste a copied image (Ctrl/Cmd+V)…">
+              <button type="button" id="add-image-btn" class="btn btn-secondary btn-small">Add</button>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </form>
+  </section>
+
+  <!-- FILTER / SEARCH -->
+  <section class="card filter-card" id="filter-card">
+    <div class="filter-row" id="filter-row">
+      <div class="filter-field">
+        <label for="book-filter">Book</label>
+        <select id="book-filter">
+          <option value="">— All Books —</option>
+        </select>
+      </div>
+      <div class="filter-field filter-field-narrow">
+        <label for="page-filter">Page</label>
+        <input type="text" id="page-filter" inputmode="numeric" placeholder="Any" title="Enter a page number — matches an exact page, or falls back to any range that contains it">
+      </div>
+      <div class="filter-field filter-field-grow">
+        <label for="search-input">Search word / definition</label>
+        <input type="text" id="search-input" placeholder="Type to search…">
+      </div>
+      <div class="entries-visibility-cluster" id="entries-visibility-cluster">
+        <div class="entries-toggle-group focus-hide-toggle-group" id="focus-hide-toggle-group" title="Focus Hide: hides every word's definition and sentences until you click that specific word to reveal them with a highlight animation.">
+          <label class="switch entries-toggle-switch" for="focus-hide-toggle">
+            <input type="checkbox" id="focus-hide-toggle">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+          <span class="entries-toggle-label">Focus hide</span>
+        </div>
+        <div class="entries-toggle-group" id="entries-toggle-group" title="Turn off to skip rendering the table below when you're not searching — saves processing on large registers. Any active filter/search still shows results regardless of this setting.">
+          <label class="switch entries-toggle-switch" for="show-entries-toggle">
+            <input type="checkbox" id="show-entries-toggle" checked>
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+          <span class="entries-toggle-label">Show entries</span>
+        </div>
+        <span id="entry-count" class="entry-count"></span>
+      </div>
+    </div>
+    <div class="visibility-controls-bar" id="table-visibility-bar">
+      <span class="visibility-bar-label">Quick Visibility:</span>
+      <button type="button" id="table-toggle-defs-btn" class="btn btn-secondary btn-small visibility-pill-btn">👁️ Hide Definitions</button>
+      <button type="button" id="table-toggle-sents-btn" class="btn btn-secondary btn-small visibility-pill-btn">💬 Hide Sentences</button>
+      <span class="visibility-bar-hint" id="focus-hide-hint">Tip: Turn on Focus Hide, then click any word to light it up and reveal its meaning.</span>
+    </div>
+    <div class="export-import-row" id="export-import-row">
+      <button type="button" id="export-json-btn" class="btn btn-secondary btn-small">Export JSON</button>
+      <button type="button" id="export-pdf-btn" class="btn btn-secondary btn-small">Export PDF</button>
+      <button type="button" id="import-btn" class="btn btn-secondary btn-small">Import JSON</button>
+      <input type="file" id="import-file-input" accept="application/json" class="hidden">
+      <button type="button" id="import-drive-btn" class="btn btn-secondary btn-small hidden" title="Import a JSON file this app has saved to your Google Drive">Import from Drive</button>
+      <button type="button" id="delete-all-btn" class="btn btn-danger btn-small">Delete All</button>
+      <span class="export-dest-group">
+        <label class="export-dest-check" title="Download the file to this device">
+          <input type="checkbox" id="export-local-checkbox" checked><span>Download</span>
+        </label>
+        <label class="export-dest-check" id="export-drive-check-wrap" title="Also save a copy to your connected Google Drive">
+          <input type="checkbox" id="export-drive-checkbox"><span>Save to Drive</span>
+        </label>
+      </span>
+      <span class="export-hint">Exports the selected book above, or everything if none is selected.</span>
+    </div>
+  </section>
+
+  <!-- TABLE -->
+  <section class="card table-card" id="table-card">
+    <div id="table-container">
+      <p id="empty-state" class="empty-state">No entries yet. Add your first word above to begin your register.</p>
+    </div>
+    <div id="table-pager" class="table-pager hidden"></div>
+  </section>
+
+  <!-- SENTENCES SECTION -->
+  <section id="sentences-section" class="sentences-section hidden" aria-label="Example Sentences">
+    <div class="card sentences-compose-card">
+      <div class="section-header-row">
+        <div>
+          <h2>Example Sentences</h2>
+          <p class="section-subtitle">Write and study context sentences separately from the main word register.</p>
+        </div>
+        <span id="sentences-summary-badge" class="entry-count">0 sentences</span>
+      </div>
+
+      <form id="sentences-section-form" class="sentences-compose-form" autocomplete="off">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="sent-word-input">Word (pick existing or type a new one)</label>
+            <input type="text" id="sent-word-input" list="sent-word-datalist" placeholder="e.g. prevaricate" required>
+            <datalist id="sent-word-datalist"></datalist>
+          </div>
+          <div class="form-group sent-new-word-fields hidden" id="sent-new-word-fields">
+            <label for="sent-new-book-input">Book for new word</label>
+            <input type="text" id="sent-new-book-input" list="book-suggestions" placeholder="e.g. GRE Words">
+          </div>
+          <div class="form-group form-group-narrow sent-new-word-fields hidden" id="sent-new-page-group">
+            <label for="sent-new-page-input">Page</label>
+            <input type="text" id="sent-new-page-input" inputmode="numeric" placeholder="1">
+          </div>
+        </div>
+        <p id="sent-word-match-hint" class="storage-sync-hint hidden"></p>
+        <div class="manual-add-row">
+          <textarea id="sent-section-input" rows="2" placeholder="Write an example sentence using this word and press Enter…" required></textarea>
+          <button type="submit" id="sent-section-add-btn" class="btn btn-primary">Add Sentence</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card filter-card">
+      <div class="filter-row">
+        <div class="filter-field">
+          <label for="sent-book-filter">Book</label>
+          <select id="sent-book-filter">
+            <option value="">— All Books —</option>
+          </select>
+        </div>
+        <div class="filter-field">
+          <label for="sent-status-filter">Show</label>
+          <select id="sent-status-filter">
+            <option value="with-sentences">Words with Sentences</option>
+            <option value="all">All Words</option>
+            <option value="without-sentences">Words Missing Sentences</option>
+          </select>
+        </div>
+        <div class="filter-field filter-field-grow">
+          <label for="sent-search-input">Search word or sentence</label>
+          <input type="text" id="sent-search-input" placeholder="Search sentences or words…">
+        </div>
+        <div class="entries-visibility-cluster">
+          <div class="entries-toggle-group focus-hide-toggle-group" title="Focus Hide: hide all definitions and sentences until you click a word">
+            <label class="switch entries-toggle-switch" for="sent-focus-mode-toggle">
+              <input type="checkbox" id="sent-focus-mode-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+            <span class="entries-toggle-label">Focus hide</span>
+          </div>
+        </div>
+      </div>
+      <div class="visibility-controls-bar">
+        <span class="visibility-bar-label">Visibility:</span>
+        <button type="button" id="sent-toggle-defs-btn" class="btn btn-secondary btn-small visibility-pill-btn">👁️ Hide Definitions</button>
+        <button type="button" id="sent-toggle-sents-btn" class="btn btn-secondary btn-small visibility-pill-btn">💬 Hide Sentences</button>
+        <span class="visibility-bar-hint">Click any word card header in Focus mode to light it up and reveal its hidden details.</span>
+      </div>
+    </div>
+
+    <div id="sentences-cards-container" class="sentences-cards-container"></div>
+  </section>
+
+  <!-- QUIZ SECTION -->
+  <section id="quiz-section" class="quiz-section hidden" aria-label="GRE Vocabulary Quiz">
+    <div class="card quiz-setup-card">
+      <div class="section-header-row">
+        <div>
+          <h2>GRE Recall Quiz</h2>
+          <p class="section-subtitle">Words marked <strong>I Remember</strong> retire from future rounds. Words marked <strong>Don't Remember</strong> repeat until mastered.</p>
+        </div>
+        <div class="quiz-header-actions">
+          <button type="button" id="quiz-start-btn" class="btn btn-primary btn-small">↻ Restart Queue</button>
+          <button type="button" id="quiz-reset-remembered-btn" class="btn btn-secondary btn-small">Reset Remembered</button>
+        </div>
+      </div>
+
+      <div class="filter-row quiz-filter-row">
+        <div class="filter-field">
+          <label for="quiz-pool-select">Quiz Pool</label>
+          <select id="quiz-pool-select">
+            <option value="unremembered">Needs Practice (Unremembered)</option>
+            <option value="all">All Words</option>
+            <option value="remembered">Remembered Only</option>
+          </select>
+        </div>
+        <div class="filter-field">
+          <label for="quiz-book-filter">Book</label>
+          <select id="quiz-book-filter">
+            <option value="">— All Books —</option>
+          </select>
+        </div>
+        <div class="quiz-pref-toggles">
+          <label class="storage-check-row" title="Keep definitions hidden when a new quiz card appears">
+            <input type="checkbox" id="quiz-default-show-def"><span>Start with Definitions visible</span>
+          </label>
+          <label class="storage-check-row" title="Keep sentences hidden when a new quiz card appears">
+            <input type="checkbox" id="quiz-default-show-sent"><span>Start with Sentences visible</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="quiz-stats-strip" id="quiz-stats-strip">
+        <div class="quiz-stat-box">
+          <span class="quiz-stat-num" id="quiz-stat-total">0</span>
+          <span class="quiz-stat-label">Total Words</span>
+        </div>
+        <div class="quiz-stat-box quiz-stat-remembered">
+          <span class="quiz-stat-num" id="quiz-stat-remembered">0</span>
+          <span class="quiz-stat-label">Remembered</span>
+        </div>
+        <div class="quiz-stat-box quiz-stat-due">
+          <span class="quiz-stat-num" id="quiz-stat-due">0</span>
+          <span class="quiz-stat-label">Needs Practice</span>
+        </div>
+        <div class="quiz-stat-box">
+          <span class="quiz-stat-num" id="quiz-stat-queue">0</span>
+          <span class="quiz-stat-label">Left in Queue</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card quiz-stage-card" id="quiz-stage-card">
+      <div id="quiz-stage-content"></div>
+    </div>
+
+    <div class="card notif-settings-card" id="notif-settings-card">
+      <div class="notif-settings-header">
+        <div>
+          <h3>🔔 Desktop Practice Reminders</h3>
+          <p class="section-subtitle">Friendly Duolingo-style PC notifications when you haven't practiced GRE words in a while.</p>
+        </div>
+        <span id="notif-permission-badge" class="tag">Checking…</span>
+      </div>
+      <div class="notif-controls-row">
+        <div class="entries-toggle-group">
+          <label class="switch entries-toggle-switch" for="notif-enabled-toggle">
+            <input type="checkbox" id="notif-enabled-toggle">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+          <span class="entries-toggle-label">Enable PC Notifications</span>
+        </div>
+        <div class="notif-interval-wrap">
+          <label for="notif-interval-select">Remind after</label>
+          <select id="notif-interval-select">
+            <option value="1">1 minute (quick check)</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+            <option value="60" selected>1 hour</option>
+            <option value="120">2 hours</option>
+            <option value="240">4 hours</option>
+            <option value="1440">24 hours</option>
+          </select>
+        </div>
+        <button type="button" id="notif-test-btn" class="btn btn-secondary btn-small">🔔 Test Notification</button>
+      </div>
+      <p id="notif-status-msg" class="storage-sync-hint hidden"></p>
+    </div>
+  </section>
+
+  <!-- GRE PAIRS SECTION -->
+  <section id="pairs-section" class="pairs-section hidden" aria-label="GRE Word Pairs &amp; Tone Tagging">
+    <!-- Compact Tone & Nuance Color Legend -->
+    <div class="card pair-legend-card" id="pair-legend-card">
+      <div class="pair-legend-header">
+        <span class="pair-legend-title">Tone &amp; Nuance Color Guide</span>
+        <span class="pair-legend-note">Colors stay consistent across cards, filters &amp; liquid/wallpaper themes</span>
+      </div>
+      <div class="pair-legend-items">
+        <span class="pair-badge pair-badge-pol-pos">+ Positive</span>
+        <span class="pair-badge pair-badge-pol-neg">− Negative</span>
+        <span class="pair-badge pair-badge-pol-neu">0 Neutral</span>
+        <span class="pair-legend-sep" aria-hidden="true">·</span>
+        <span class="pair-badge pair-badge-int-mild">Mild</span>
+        <span class="pair-badge pair-badge-int-mod">Moderate</span>
+        <span class="pair-badge pair-badge-int-ext">Extreme</span>
+        <span class="pair-legend-sep" aria-hidden="true">·</span>
+        <span class="pair-badge pair-badge-reg-cas">Casual</span>
+        <span class="pair-badge pair-badge-reg-std">Standard</span>
+        <span class="pair-badge pair-badge-reg-for">Formal / Literary</span>
+        <span class="pair-legend-sep" aria-hidden="true">·</span>
+        <span class="pair-badge pair-badge-tgt-per">Person</span>
+        <span class="pair-badge pair-badge-tgt-thg">Thing / Idea</span>
+        <span class="pair-badge pair-badge-tgt-both">Both</span>
+      </div>
+    </div>
+
+    <!-- Add / Edit Word Pair Form -->
+    <div class="card pair-form-card" id="pair-form-card">
+      <div class="section-header-row">
+        <div>
+          <h2 id="pair-form-heading">Add a GRE Word Pair</h2>
+          <p class="section-subtitle">Group synonyms, antonyms, intensity scales, look-alikes, or cause-effect pairs with tone polarity &amp; nuance notes.</p>
+        </div>
+        <span id="pairs-summary-badge" class="entry-count">0 pairs</span>
+      </div>
+
+      <form id="pair-form" autocomplete="off">
+        <datalist id="pair-word-datalist"></datalist>
+
+        <div class="pair-ai-toolbar" aria-label="GRE Pair AI Lookup & Auto-Fill">
+          <button type="button" id="pair-search-ai-btn" class="btn btn-gemini btn-small" title="Send Word A (and optional Word B) to the selected AI using the GRE Pair Coach prompt (requires the AI Bridge extension)">
+            <span class="gemini-btn-icon" id="pair-search-ai-icon"></span> <span class="gemini-btn-label" id="pair-search-ai-label">Search AI (GRE Pair)</span>
+          </button>
+          <button type="button" id="pair-restart-ai-btn" class="btn btn-gemini btn-small" title="Restart the selected AI tab and send this GRE pair prompt">
+            <span class="gemini-btn-icon">🔄</span> <span class="gemini-btn-label">Restart AI Tab</span>
+          </button>
+          <button type="button" id="pair-ai-paste-toggle-btn" class="btn btn-secondary btn-small" aria-expanded="false">
+            📋 Paste / Auto-Fill AI Output
+          </button>
+          <span id="pair-ai-status" class="pair-ai-status hidden"></span>
+        </div>
+
+        <div id="pair-ai-paste-panel" class="pair-ai-paste-panel hidden">
+          <div class="def-label-row">
+            <label for="pair-ai-paste-input">Paste GRE Coach AI Output (Full A–D reply or <code>COMMON_DEF: ... | PAIR_B: ...</code> line)</label>
+          </div>
+          <textarea id="pair-ai-paste-input" rows="3" placeholder="Paste the AI response containing COMMON_DEF: ... | PAIR_B: ... | TONE_NUANCE: ... | COMMON_SENTENCE: ... | MEMORY_TRICK: ... | GRE_TRAP_TRICK: ... | US_PRON_A: ... | IMAGE_PROMPT: ..."></textarea>
+          <div class="pair-ai-paste-actions">
+            <button type="button" id="pair-ai-paste-apply-btn" class="btn btn-primary btn-small">Auto-Fill Pair Fields</button>
+            <button type="button" id="pair-copy-gre-prompt-btn" class="btn btn-secondary btn-small">Copy GRE Coach Prompt</button>
+            <button type="button" id="pair-ai-paste-close-btn" class="btn btn-secondary btn-small">Close</button>
+          </div>
+        </div>
+
+        <div class="pair-words-grid">
+          <div class="form-group">
+            <div class="pair-word-label-row">
+              <label for="pair-word-a-input">Word A</label>
+              <button type="button" id="pair-link-a-btn" class="link-btn" title="Auto-fill from a matching word in your vocabulary register">Link from Register</button>
+            </div>
+            <input type="text" id="pair-word-a-input" list="pair-word-datalist" placeholder="e.g. Scold or Alacrity" required>
+            <div class="pronunciation-panel pair-pron-panel" aria-label="Word A Pronunciation">
+              <div class="pron-row">
+                <span class="pron-accent">US</span>
+                <span id="pair-a-pron-us-text" class="pron-text">—</span>
+                <button type="button" id="pair-a-pron-us-btn" class="icon-btn pron-play-btn" title="Play Word A American pronunciation">🔊</button>
+              </div>
+              <div class="pron-row">
+                <span class="pron-accent">UK</span>
+                <span id="pair-a-pron-uk-text" class="pron-text">—</span>
+                <button type="button" id="pair-a-pron-uk-btn" class="icon-btn pron-play-btn" title="Play Word A British pronunciation">🔊</button>
+              </div>
+            </div>
+            <p id="pair-word-a-match" class="pair-register-match hidden"></p>
+          </div>
+
+          <div class="pair-connector-preview" id="pair-connector-preview" aria-hidden="true">↔</div>
+
+          <div class="form-group">
+            <div class="pair-word-label-row">
+              <label for="pair-word-b-input">Word B</label>
+              <button type="button" id="pair-link-b-btn" class="link-btn" title="Auto-fill from a matching word in your vocabulary register">Link from Register</button>
+            </div>
+            <input type="text" id="pair-word-b-input" list="pair-word-datalist" placeholder="e.g. Castigate or Apathy" required>
+            <div class="pronunciation-panel pair-pron-panel" aria-label="Word B Pronunciation">
+              <div class="pron-row">
+                <span class="pron-accent">US</span>
+                <span id="pair-b-pron-us-text" class="pron-text">—</span>
+                <button type="button" id="pair-b-pron-us-btn" class="icon-btn pron-play-btn" title="Play Word B American pronunciation">🔊</button>
+              </div>
+              <div class="pron-row">
+                <span class="pron-accent">UK</span>
+                <span id="pair-b-pron-uk-text" class="pron-text">—</span>
+                <button type="button" id="pair-b-pron-uk-btn" class="icon-btn pron-play-btn" title="Play Word B British pronunciation">🔊</button>
+              </div>
+            </div>
+            <p id="pair-word-b-match" class="pair-register-match hidden"></p>
+          </div>
+        </div>
+
+        <div class="form-group pair-type-group">
+          <label for="pair-type-select">Pair Relationship Type</label>
+          <select id="pair-type-select">
+            <option value="Direct Synonyms">Direct Synonyms (Sentence Equivalence)</option>
+            <option value="Direct Antonyms">Direct Antonyms (Opposite Meanings)</option>
+            <option value="Degree / Intensity">Degree / Intensity (Mild → Extreme)</option>
+            <option value="Confusable / Look-Alike">Confusable / Look-Alike (Trap Pair)</option>
+            <option value="Cause &amp; Effect">Cause &amp; Effect (Word A → Word B)</option>
+          </select>
+          <p id="pair-type-hint" class="pair-type-hint">Nearly identical meanings — ideal for GRE Sentence Equivalence.</p>
+        </div>
+
+        <div class="pair-tones-toolbar">
+          <span class="pair-tones-heading">Tone &amp; Secondary Nuances</span>
+          <button type="button" id="pair-copy-tone-btn" class="btn btn-secondary btn-small">⇄ Copy Word A's tone to Word B</button>
+        </div>
+
+        <div class="pair-tones-grid">
+          <!-- WORD A TONE -->
+          <div class="pair-tone-panel" id="pair-tone-panel-a" data-side="a">
+            <div class="pair-tone-panel-title">Word A Tone</div>
+
+            <div class="pair-tone-field">
+              <span class="pair-tone-label">Core Sentiment (Polarity)</span>
+              <div class="pair-polarity-group" id="pair-a-polarity-group" role="group" aria-label="Word A Polarity">
+                <button type="button" class="pair-pol-btn pair-pol-pos" data-side="a" data-polarity="Positive (+)">+ Positive</button>
+                <button type="button" class="pair-pol-btn pair-pol-neg" data-side="a" data-polarity="Negative (-)">− Negative</button>
+                <button type="button" class="pair-pol-btn pair-pol-neu active" data-side="a" data-polarity="Neutral (0)">0 Neutral</button>
+              </div>
+            </div>
+
+            <div class="pair-nuance-selects">
+              <div class="pair-tone-field">
+                <label for="pair-a-intensity">Intensity</label>
+                <select id="pair-a-intensity">
+                  <option value="N/A">N/A</option>
+                  <option value="Mild">Mild</option>
+                  <option value="Moderate">Moderate</option>
+                  <option value="Extreme">Extreme</option>
+                </select>
+              </div>
+              <div class="pair-tone-field">
+                <label for="pair-a-formality">Formality</label>
+                <select id="pair-a-formality">
+                  <option value="N/A">N/A</option>
+                  <option value="Casual">Casual</option>
+                  <option value="Standard">Standard</option>
+                  <option value="Formal / Literary">Formal / Literary</option>
+                </select>
+              </div>
+              <div class="pair-tone-field">
+                <label for="pair-a-target">Target</label>
+                <select id="pair-a-target">
+                  <option value="N/A">N/A</option>
+                  <option value="Describes a Person">Describes a Person</option>
+                  <option value="Describes a Thing / Idea">Describes a Thing / Idea</option>
+                  <option value="Both">Both</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- WORD B TONE -->
+          <div class="pair-tone-panel" id="pair-tone-panel-b" data-side="b">
+            <div class="pair-tone-panel-title">Word B Tone</div>
+
+            <div class="pair-tone-field">
+              <span class="pair-tone-label">Core Sentiment (Polarity)</span>
+              <div class="pair-polarity-group" id="pair-b-polarity-group" role="group" aria-label="Word B Polarity">
+                <button type="button" class="pair-pol-btn pair-pol-pos" data-side="b" data-polarity="Positive (+)">+ Positive</button>
+                <button type="button" class="pair-pol-btn pair-pol-neg" data-side="b" data-polarity="Negative (-)">− Negative</button>
+                <button type="button" class="pair-pol-btn pair-pol-neu active" data-side="b" data-polarity="Neutral (0)">0 Neutral</button>
+              </div>
+            </div>
+
+            <div class="pair-nuance-selects">
+              <div class="pair-tone-field">
+                <label for="pair-b-intensity">Intensity</label>
+                <select id="pair-b-intensity">
+                  <option value="N/A">N/A</option>
+                  <option value="Mild">Mild</option>
+                  <option value="Moderate">Moderate</option>
+                  <option value="Extreme">Extreme</option>
+                </select>
+              </div>
+              <div class="pair-tone-field">
+                <label for="pair-b-formality">Formality</label>
+                <select id="pair-b-formality">
+                  <option value="N/A">N/A</option>
+                  <option value="Casual">Casual</option>
+                  <option value="Standard">Standard</option>
+                  <option value="Formal / Literary">Formal / Literary</option>
+                </select>
+              </div>
+              <div class="pair-tone-field">
+                <label for="pair-b-target">Target</label>
+                <select id="pair-b-target">
+                  <option value="N/A">N/A</option>
+                  <option value="Describes a Person">Describes a Person</option>
+                  <option value="Describes a Thing / Idea">Describes a Thing / Idea</option>
+                  <option value="Both">Both</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="pair-tones-toolbar pair-details-toolbar">
+          <span class="pair-tones-heading">Definitions &amp; Example Sentences</span>
+          <div class="entries-toggle-group" title="Type one definition and apply it to both Word A and Word B">
+            <label class="switch entries-toggle-switch" for="pair-shared-def-toggle">
+              <input type="checkbox" id="pair-shared-def-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+            <span class="entries-toggle-label">Single definition for both words</span>
+          </div>
+        </div>
+
+        <div id="pair-shared-def-panel" class="pair-detail-panel pair-shared-def-panel hidden">
+          <div class="form-group">
+            <div class="def-label-row">
+              <label for="pair-shared-def-input">Shared Definition (Applies to Word A &amp; Word B)</label>
+            </div>
+            <div id="pair-shared-defs-list" class="definitions-list scroll-panel pair-mini-list"></div>
+            <div class="manual-add-row">
+              <textarea id="pair-shared-def-input" rows="2" placeholder="Write one definition for both words and press Enter…"></textarea>
+              <button type="button" id="pair-shared-add-def-btn" class="btn btn-secondary btn-small">Add to Both</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pair-details-grid">
+          <!-- WORD A DEFINITIONS & SENTENCES -->
+          <div class="pair-detail-panel">
+            <div class="form-group" id="pair-a-defs-group">
+              <div class="def-label-row">
+                <label for="pair-a-def-input">Word A Definitions</label>
+              </div>
+              <div id="pair-a-defs-list" class="definitions-list scroll-panel pair-mini-list"></div>
+              <div class="manual-add-row">
+                <textarea id="pair-a-def-input" rows="2" placeholder="Write Word A definition and press Enter…"></textarea>
+                <button type="button" id="pair-a-add-def-btn" class="btn btn-secondary btn-small">Add</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <div class="def-label-row">
+                <label for="pair-a-sent-input">Word A Example Sentences</label>
+              </div>
+              <div id="pair-a-sents-list" class="definitions-list scroll-panel pair-mini-list"></div>
+              <div class="manual-add-row">
+                <textarea id="pair-a-sent-input" rows="2" placeholder="Write Word A example sentence and press Enter…"></textarea>
+                <button type="button" id="pair-a-add-sent-btn" class="btn btn-secondary btn-small">Add</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- WORD B DEFINITIONS & SENTENCES -->
+          <div class="pair-detail-panel">
+            <div class="form-group" id="pair-b-defs-group">
+              <div class="def-label-row">
+                <label for="pair-b-def-input">Word B Definitions</label>
+              </div>
+              <div id="pair-b-defs-list" class="definitions-list scroll-panel pair-mini-list"></div>
+              <div class="manual-add-row">
+                <textarea id="pair-b-def-input" rows="2" placeholder="Write Word B definition and press Enter…"></textarea>
+                <button type="button" id="pair-b-add-def-btn" class="btn btn-secondary btn-small">Add</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <div class="def-label-row">
+                <label for="pair-b-sent-input">Word B Example Sentences</label>
+              </div>
+              <div id="pair-b-sents-list" class="definitions-list scroll-panel pair-mini-list"></div>
+              <div class="manual-add-row">
+                <textarea id="pair-b-sent-input" rows="2" placeholder="Write Word B example sentence and press Enter…"></textarea>
+                <button type="button" id="pair-b-add-sent-btn" class="btn btn-secondary btn-small">Add</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-group pair-shared-sents-group">
+          <div class="def-label-row">
+            <label for="pair-sent-input">Pair Comparison / Context Sentences (Optional)</label>
+          </div>
+          <div id="pair-sents-list" class="definitions-list scroll-panel pair-mini-list"></div>
+          <div class="manual-add-row">
+            <textarea id="pair-sent-input" rows="2" placeholder="Write a comparison / GRE practice sentence using this pair and press Enter…"></textarea>
+            <button type="button" id="pair-add-sent-btn" class="btn btn-secondary btn-small">Add</button>
+          </div>
+        </div>
+
+        <div class="form-group pair-nuance-note-group">
+          <label for="pair-nuance-input">Nuance / Trap Note</label>
+          <textarea id="pair-nuance-input" rows="2" placeholder="e.g. Both mean short-lived (formal register), OR Disinterested = impartial vs. Uninterested = bored"></textarea>
+        </div>
+
+        <div class="form-group pair-image-form-group" id="pair-image-form-group">
+          <div class="def-label-row">
+            <label for="pair-image-url-input">Pair Visual / Painting Cue (Optional)</label>
+            <button type="button" id="pair-fetch-image-btn" class="link-btn" title="Find an image matching the pair or IMAGE_PROMPT">Find Visual</button>
+          </div>
+          <div id="pair-image-preview-wrap" class="pair-image-preview-wrap hidden">
+            <img id="pair-image-preview-img" class="pair-image-preview-img" src="" alt="GRE pair visual">
+            <div class="pair-image-preview-meta">
+              <p id="pair-image-prompt-caption" class="pair-image-prompt-caption hidden"></p>
+              <button type="button" id="pair-image-clear-btn" class="btn btn-secondary btn-small">Remove Visual</button>
+            </div>
+          </div>
+          <div class="manual-add-row">
+            <input type="url" id="pair-image-url-input" placeholder="Paste an image URL (auto-filled when AI attaches an image or IMAGE_PROMPT)…">
+            <button type="button" id="pair-set-image-btn" class="btn btn-secondary btn-small">Set Image</button>
+          </div>
+        </div>
+
+        <p id="pair-form-error" class="pair-form-error hidden"></p>
+        <p id="pair-single-word-hint" class="pair-single-word-hint hidden">Single-word mode active: only one word is entered, so saving will add it as a normal vocabulary word.</p>
+
+        <div class="pair-form-actions">
+          <button type="submit" id="pair-submit-btn" class="btn btn-primary">Save Word Pair</button>
+          <button type="button" id="pair-cancel-edit-btn" class="btn btn-secondary hidden">Cancel Edit</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Filter & Flashcard Study Controls -->
+    <div class="card filter-card pair-filter-card">
+      <div class="filter-row">
+        <div class="filter-field filter-field-grow">
+          <label for="pair-search-input">Search pairs</label>
+          <input type="text" id="pair-search-input" placeholder="Search Word A, Word B, or nuance note…">
+        </div>
+        <div class="filter-field">
+          <label for="pair-filter-type">Pair Type</label>
+          <select id="pair-filter-type">
+            <option value="">All Relationship Types</option>
+            <option value="Direct Synonyms">Direct Synonyms</option>
+            <option value="Direct Antonyms">Direct Antonyms</option>
+            <option value="Degree / Intensity">Degree / Intensity</option>
+            <option value="Confusable / Look-Alike">Confusable / Look-Alike</option>
+            <option value="Cause &amp; Effect">Cause &amp; Effect</option>
+          </select>
+        </div>
+        <div class="entries-visibility-cluster">
+          <div class="entries-toggle-group" title="Quick Flashcard Flip Mode: hides relationship type, tones, definitions &amp; nuance notes until you click a pair card.">
+            <label class="switch entries-toggle-switch" for="pair-study-hide-toggle">
+              <input type="checkbox" id="pair-study-hide-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+            <span class="entries-toggle-label">Hide Definitions &amp; Nuances</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="pair-polarity-filter-row" id="pair-polarity-filter-row">
+        <span class="visibility-bar-label">Filter by Polarity:</span>
+        <button type="button" class="pair-filter-chip active" data-pol-filter="">All</button>
+        <button type="button" class="pair-filter-chip pair-chip-pos" data-pol-filter="Positive (+)">+ Positive</button>
+        <button type="button" class="pair-filter-chip pair-chip-neg" data-pol-filter="Negative (-)">− Negative</button>
+        <button type="button" class="pair-filter-chip pair-chip-neu" data-pol-filter="Neutral (0)">0 Neutral</button>
+        <span class="visibility-bar-hint" id="pair-study-hint">Turn on "Hide Definitions &amp; Nuances" to quiz yourself on tone &amp; pair relationships.</span>
+      </div>
+    </div>
+
+    <!-- Saved Word Pairs List -->
+    <div id="pairs-cards-container" class="pairs-cards-container"></div>
+  </section>
+
+  <!-- DIFFICULT WORDS & PAIRS SECTION (Gated by Fetch Limits -> Difficult Words Mode) -->
+  <section id="difficult-section" class="difficult-section hidden" aria-label="Difficult Words &amp; Pairs">
+    <div class="card difficult-header-card">
+      <div class="section-header-row">
+        <div>
+          <h2><span aria-hidden="true">🦉</span> Difficult Words &amp; Pairs</h2>
+          <p class="section-subtitle">Focused collection of single words and GRE word pairs you flagged for extra review.</p>
+        </div>
+        <span id="difficult-summary-badge" class="entry-count">0 items</span>
+      </div>
+
+      <div class="filter-row difficult-filter-row">
+        <div class="filter-field filter-field-grow">
+          <label for="difficult-search-input">Search difficult items</label>
+          <input type="text" id="difficult-search-input" placeholder="Search word, definition, sentence, or nuance note…">
+        </div>
+        <div class="difficult-type-filter-group" id="difficult-type-filter-row" role="group" aria-label="Filter difficult items">
+          <button type="button" class="pair-filter-chip active" data-diff-filter="all">All</button>
+          <button type="button" class="pair-filter-chip" data-diff-filter="words">Single Words</button>
+          <button type="button" class="pair-filter-chip" data-diff-filter="pairs">Word Pairs</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="difficult-items-list" class="difficult-items-list"></div>
+  </section>
+
+</main>
+
+<div id="app-toast-stack" class="app-toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+<!-- AI SETTINGS MODAL -->
+<div id="ai-settings-modal" class="modal hidden">
+  <div class="modal-content">
+    <h3>AI Settings</h3>
+    <p class="ai-settings-hint">
+      Works with any local server that speaks the OpenAI chat-completions API
+      (e.g. Ollama, LM Studio) or a hosted provider. The API key is only
+      needed for hosted/cloud providers — leave it blank for a local server.
+    </p>
+    <div class="form-group">
+      <label for="ai-settings-url">API URL</label>
+      <input type="text" id="ai-settings-url" placeholder="http://localhost:11434">
+    </div>
+    <div class="form-group">
+      <label for="ai-settings-model">Model Name</label>
+      <input type="text" id="ai-settings-model" placeholder="llama3.2:3b">
+    </div>
+    <div class="form-group">
+      <label for="ai-settings-key">API Key <span class="ai-settings-optional">(optional, for cloud providers)</span></label>
+      <input type="password" id="ai-settings-key" placeholder="Leave blank for local servers">
+      <p class="ai-settings-key-warning">Kept only for this browser tab session (cleared when you close the tab) — never sent anywhere except the API URL above. Avoid pasting a key that also has access to other resources.</p>
+    </div>
+    <div class="modal-actions">
+      <button id="ai-settings-reset-btn" class="btn btn-secondary" type="button">Reset to Defaults</button>
+      <button id="ai-settings-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="ai-settings-save-btn" class="btn btn-primary" type="button">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<!-- EDIT MODAL -->
+<div id="edit-modal" class="modal hidden">
+  <div class="modal-content">
+    <h3>Edit Entry</h3>
+    <div class="form-group">
+      <label for="edit-word">Word</label>
+      <input type="text" id="edit-word">
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label for="edit-book">Book Title</label>
+        <input type="text" id="edit-book">
+      </div>
+      <div class="form-group form-group-narrow">
+        <label for="edit-page">Page</label>
+        <input type="text" id="edit-page" inputmode="numeric" title="A single page (42) or a page range (450-470)">
+      </div>
+    </div>
+
+    <div class="form-group">
+      <div class="def-label-row">
+        <label>Definitions</label>
+        <span class="select-links">
+          <button type="button" class="link-btn" id="edit-def-select-all-btn">All</button>
+          <button type="button" class="link-btn" id="edit-def-select-none-btn">None</button>
+        </span>
+      </div>
+      <div id="edit-definitions-list" class="definitions-list"></div>
+      <div class="manual-add-row">
+        <textarea id="edit-definition-input" rows="2" placeholder="Add another definition…"></textarea>
+        <button type="button" id="edit-add-definition-btn" class="btn btn-secondary btn-small">Add</button>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <div class="def-label-row">
+        <label>Example Sentences</label>
+        <span class="select-links">
+          <button type="button" class="link-btn" id="edit-sent-select-all-btn">All</button>
+          <button type="button" class="link-btn" id="edit-sent-select-none-btn">None</button>
+        </span>
+      </div>
+      <div id="edit-sentences-list" class="definitions-list"></div>
+      <div class="manual-add-row">
+        <textarea id="edit-sentence-input" rows="2" placeholder="Add an example sentence…"></textarea>
+        <button type="button" id="edit-add-sentence-btn" class="btn btn-secondary btn-small">Add</button>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <div class="def-label-row">
+        <label>Images</label>
+        <span class="select-links">
+          <button type="button" class="link-btn" id="edit-img-select-all-btn">All</button>
+          <button type="button" class="link-btn" id="edit-img-select-none-btn">None</button>
+        </span>
+      </div>
+      <div id="edit-images-gallery" class="images-gallery"></div>
+      <div class="manual-add-row">
+        <input type="url" id="edit-image-url-input" placeholder="Paste an image URL, or paste a copied image…">
+        <button type="button" id="edit-add-image-btn" class="btn btn-secondary btn-small">Add</button>
+      </div>
+    </div>
+
+    <div class="modal-actions">
+      <button id="cancel-edit-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="save-edit-btn" class="btn btn-primary" type="button">Save Changes</button>
+    </div>
+  </div>
+</div>
+
+<!-- TO PAGE AUTO-FILL CONFIRM MODAL -->
+<div id="topage-confirm-modal" class="modal hidden">
+  <div class="modal-content modal-content-compact">
+    <h3>Fill Pending Entries?</h3>
+    <p class="confirm-prompt-text" id="topage-confirm-text">Do you want to fill the pending entries with this To Page value?</p>
+    <div class="modal-actions">
+      <button id="topage-confirm-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="topage-confirm-ok-btn" class="btn btn-primary" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- SYNC DIRECTION CHANGE — TWO-STEP CONFIRM MODAL -->
+<div id="sync-direction-modal" class="modal hidden">
+  <div class="modal-content modal-content-compact">
+    <h3>⚠️ Change Sync Direction?</h3>
+    <p class="confirm-prompt-text" id="sync-direction-modal-warning"></p>
+    <p class="confirm-prompt-text">This will apply immediately, and be remembered from now on — it won't ask again unless you change it here.</p>
+    <div class="form-group">
+      <label for="sync-direction-confirm-input" id="sync-direction-confirm-label"></label>
+      <input type="text" id="sync-direction-confirm-input" autocomplete="off" placeholder="Type the phrase exactly">
+    </div>
+    <div class="modal-actions">
+      <button id="sync-direction-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="sync-direction-confirm-btn" class="btn btn-danger" type="button" disabled>Confirm &amp; Overwrite</button>
+    </div>
+  </div>
+</div>
+
+<!-- IMPORT FROM GOOGLE DRIVE -->
+<div id="drive-import-modal" class="modal hidden">
+  <div class="modal-content">
+    <h3>Import from Google Drive</h3>
+    <p class="confirm-prompt-text">
+      Pick a JSON file to merge into your register (duplicates are skipped automatically).
+      This only lists files this app itself created in your Drive — its own backups, plus
+      anything you've saved there via the "Save to Drive" export option — since Drive access
+      here is limited to files the app created.
+    </p>
+    <div id="drive-import-list" class="drive-import-list">
+      <p class="drive-import-status">Loading files from Google Drive…</p>
+    </div>
+    <div class="modal-actions">
+      <button id="drive-import-cancel-btn" class="btn btn-secondary" type="button">Close</button>
+      <button id="drive-import-refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+    </div>
+  </div>
+</div>
+
+<!-- YOUTUBE PLAYLIST — CREATE / RENAME MODAL (Playlist Part 2A). One
+     shared small form for both actions — youtube-window.js swaps the
+     title/button label depending on mode. Deliberately plain .modal/
+     .modal-content markup, same as the app's other dialogs above, kept
+     as a top-level sibling here (not nested inside #vocab-youtube-window)
+     since that window's own CSS transform would otherwise clip a
+     position:fixed descendant like this. -->
+<div id="yw-playlist-name-modal" class="modal hidden">
+  <div class="modal-content modal-content-compact">
+    <h3 id="yw-playlist-name-modal-title">New Playlist</h3>
+    <div class="form-group">
+      <label for="yw-playlist-name-input">Playlist name</label>
+      <input type="text" id="yw-playlist-name-input" autocomplete="off" spellcheck="false" placeholder="e.g. Reading Music" maxlength="200">
+    </div>
+    <p class="confirm-prompt-text yw-playlist-name-error hidden" id="yw-playlist-name-error"></p>
+    <div class="modal-actions">
+      <button id="yw-playlist-name-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="yw-playlist-name-save-btn" class="btn btn-primary" type="button">Create</button>
+    </div>
+  </div>
+</div>
+
+<!-- YOUTUBE PLAYLIST — DELETE CONFIRM MODAL (Playlist Part 2A). Destructive
+     action, so it requires an explicit confirm click (see
+     openPlaylistDeleteModal() in youtube-window.js) rather than deleting
+     straight from the ⋮ menu. -->
+<div id="yw-playlist-delete-modal" class="modal hidden">
+  <div class="modal-content modal-content-compact">
+    <h3>Delete playlist?</h3>
+    <p class="confirm-prompt-text" id="yw-playlist-delete-text"></p>
+    <p class="confirm-prompt-text">The YouTube videos themselves will not be affected.</p>
+    <div class="modal-actions">
+      <button id="yw-playlist-delete-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="yw-playlist-delete-confirm-btn" class="btn btn-danger" type="button">Delete</button>
+    </div>
+  </div>
+</div>
+
+<!-- YOUTUBE PLAYLIST — IMPORT MODAL (Playlist Part 5). The file itself is
+     picked via the hidden #yw-playlist-import-input below (no drag/drop
+     zone — same "click a button, browser handles the picker" convention
+     as #import-file-input elsewhere in this app); this modal only appears
+     once a file has already been read and validated client-side
+     (parsePlaylistImportFile() in youtube-window.js), so it only ever
+     shows a real summary + a merge/replace choice, never a raw file
+     picker. -->
+<input type="file" id="yw-playlist-import-input" accept="application/json,.json" class="hidden">
+<div id="yw-playlist-import-modal" class="modal hidden">
+  <div class="modal-content modal-content-compact">
+    <h3>Import Playlists</h3>
+    <p class="confirm-prompt-text" id="yw-playlist-import-summary"></p>
+    <div class="form-group">
+      <label><input type="radio" name="yw-playlist-import-mode" value="merge" checked> Merge — add alongside your current playlists</label><br>
+      <label><input type="radio" name="yw-playlist-import-mode" value="replace"> Replace — remove current playlists first</label>
+    </div>
+    <p class="confirm-prompt-text yw-playlist-import-error hidden" id="yw-playlist-import-error"></p>
+    <div class="modal-actions">
+      <button id="yw-playlist-import-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="yw-playlist-import-confirm-btn" class="btn btn-primary" type="button">Import</button>
+    </div>
+  </div>
+</div>
+
+<!-- 🎧 FLOATING VOCABULARY AUDIO WINDOW — detachable mini-player for
+     cycling through saved words and replaying their pronunciation.
+     Entirely gated behind the "Audio Window" master toggle in the
+     header (#audio-window-toggle-btn) — see the "FLOATING VOCABULARY
+     AUDIO WINDOW" block near the end of script.js. Hidden by default;
+     when the master toggle is OFF this stays hidden and inert no
+     matter what else happens on the page. Position is draggable via
+     the header bar once open (see #vaw-drag-handle). -->
+<div id="vocab-audio-window" class="vocab-audio-window hidden" aria-hidden="true">
+  <div class="vaw-header" id="vaw-drag-handle" title="Drag to move">
+    <span class="vaw-drag-grip" aria-hidden="true">⠿</span>
+    <div class="vaw-header-main">
+      <span id="vaw-word" class="vaw-word">—</span>
+      <span id="vaw-position" class="vaw-position"></span>
+    </div>
+    <div class="vaw-header-actions">
+      <button type="button" id="vaw-hotkeys-btn" class="icon-btn" title="Configure hotkeys">⌨️</button>
+      <button type="button" id="vaw-close-btn" class="icon-btn" title="Close audio window">✕</button>
+    </div>
+  </div>
+
+  <div class="vaw-body">
+    <div class="vaw-pron-text-row">
+      <div class="pron-row">
+        <span class="pron-accent">US</span>
+        <span id="vaw-us-text" class="pron-text">—</span>
+      </div>
+      <div class="pron-row">
+        <span class="pron-accent">UK</span>
+        <span id="vaw-uk-text" class="pron-text">—</span>
+      </div>
+    </div>
+
+    <div class="vaw-pron-row">
+      <button type="button" id="vaw-play-us-btn" class="icon-btn pron-play-btn" title="Play American pronunciation">US 🔊</button>
+      <button type="button" id="vaw-play-uk-btn" class="icon-btn pron-play-btn" title="Play British pronunciation">UK 🔊</button>
+    </div>
+
+    <div id="vaw-definitions" class="vaw-definitions scroll-panel">
+      <p class="vaw-empty-state">Double-click any word's definitions in the table below to load it here.</p>
+    </div>
+
+    <div class="vaw-cycle-row">
+      <button type="button" id="vaw-prev-btn" class="btn btn-secondary btn-small" title="Previous word">◀ Prev</button>
+      <button type="button" id="vaw-next-btn" class="btn btn-secondary btn-small" title="Next word">Next ▶</button>
+    </div>
+
+    <div class="vaw-delete-row">
+      <button type="button" id="vaw-delete-btn" class="btn btn-danger btn-small" title="Remove this word from the Audio Window only (keeps it in your register)">🗑️ Remove from Window</button>
+    </div>
+
+    <!-- Width-only resize handle — drag left/right to make the window
+         narrower/wider. Scoped to .vaw-body (not the header) so it never
+         overlaps the ⌨️/✕ header buttons; see initVawResize() near the
+         end of script.js. -->
+    <div id="vaw-resize-handle" class="vaw-resize-handle" title="Drag to resize width">
+      <span class="vaw-resize-grip" aria-hidden="true">⋮</span>
+    </div>
+    <div id="vaw-resize-tooltip" class="vaw-resize-tooltip hidden"></div>
+  </div>
+</div>
+
+<!-- 📝 FLOATING NOTEPAD — a cute little scratchpad for jotting down app
+     update ideas, bugs, or to-dos while you're using the app. Entirely
+     separate from your vocabulary entries — gated behind the "Notepad"
+     master toggle in the header (#notepad-toggle-btn), same open/close/
+     drag pattern as the Audio Window above. Whatever you type is saved
+     to localStorage as you go (see the "FLOATING NOTEPAD" block in
+     script.js) — nothing here is ever sent anywhere. -->
+<div id="vocab-notepad-window" class="vocab-notepad-window hidden" aria-hidden="true">
+  <div class="np-header" id="np-drag-handle" title="Drag to move">
+    <span class="np-drag-grip" aria-hidden="true">⠿</span>
+    <div class="np-header-main">
+      <span class="np-pin" aria-hidden="true">📌</span>
+      <span class="np-title">Notepad</span>
+    </div>
+    <div class="np-header-actions">
+      <span id="np-saved-tag" class="np-saved-tag hidden">Saved ✓</span>
+      <button type="button" id="np-clear-btn" class="icon-btn" title="Clear notepad">🗑️</button>
+      <button type="button" id="np-close-btn" class="icon-btn" title="Close notepad">✕</button>
+    </div>
+  </div>
+  <div class="np-body">
+    <textarea id="np-textarea" class="np-textarea" placeholder="Jot down update ideas, bugs to fix, features to add…" spellcheck="true"></textarea>
+  </div>
+</div>
+
+<!-- 🗺️ FLOATING VOCABULARY MAP WINDOW — detachable pan/zoom map viewer for
+     pinning book locations against the words that reference them. Gated
+     behind the "Map Window" master toggle (#map-window-toggle-btn), same
+     pattern as the Audio Window above. Hidden by default; all behavior
+     lives in map-window.js (loaded after script.js, since it hooks a few
+     of script.js's existing entry points — see the comments in that
+     file). Position is draggable via the header bar once open. -->
+<div id="vocab-map-window" class="vocab-map-window hidden" aria-hidden="true">
+  <div class="mw-header" id="mw-drag-handle" title="Drag to move">
+    <div class="mw-header-main">
+      <span class="mw-drag-grip" aria-hidden="true">⠿</span>
+      <span id="mw-title" class="mw-title">Map</span>
+    </div>
+    <div class="mw-header-actions">
+      <button type="button" id="mw-options-btn" class="icon-btn" title="Map settings — tools, size &amp; fit, image">⚙️</button>
+      <button type="button" id="mw-close-btn" class="icon-btn" title="Close map window">✕</button>
+    </div>
+  </div>
+
+  <div class="mw-toolbar">
+    <select id="mw-region-select" class="mw-region-select" title="Choose a map">
+      <option value="">No map selected…</option>
+    </select>
+    <div class="mw-zoom-controls">
+      <button type="button" id="vaw-map-zoom-out" class="icon-btn mw-zoom-btn" title="Zoom out">−</button>
+      <span id="mw-zoom-level" class="mw-zoom-level">100%</span>
+      <button type="button" id="vaw-map-zoom-in" class="icon-btn mw-zoom-btn" title="Zoom in">+</button>
+      <button type="button" id="mw-zoom-reset" class="icon-btn" title="Reset view">⤢</button>
+    </div>
+  </div>
+
+  <div id="mw-options-panel" class="mw-options-panel hidden">
+    <div class="mw-settings-section">
+      <p class="mw-settings-section-title">Header bar</p>
+      <div class="mw-fit-row">
+        <span class="mw-fit-label">Size</span>
+        <div class="mw-fit-segmented" role="group" aria-label="Header bar size">
+          <button type="button" id="mw-header-size-micro" class="mw-fit-seg-btn" data-header-size="micro" title="Elegant floating pill — just the drag handle, title &amp; ⚙️, hovering over the map with nothing else in the way">Micro</button>
+          <button type="button" id="mw-header-size-compact" class="mw-fit-seg-btn" data-header-size="compact" title="Slim header — less vertical space taken from the map">Compact</button>
+          <button type="button" id="mw-header-size-normal" class="mw-fit-seg-btn" data-header-size="normal" title="Default header size">Normal</button>
+          <button type="button" id="mw-header-size-roomy" class="mw-fit-seg-btn" data-header-size="roomy" title="Taller header — bigger title &amp; buttons">Roomy</button>
+        </div>
+      </div>
+      <p id="mw-header-size-hint" class="storage-sync-hint hidden">Micro hides the drag handle &amp; title completely — nothing but ⚙️ sits over the map. Hover the top-left corner (or start dragging) to bring the drag handle back into view for a moment. The ✕ moves down to the "Close Map Window" button below. Works best with the toolbar hidden too.</p>
+      <div class="bubbly-toggle-row">
+        <div class="bubbly-toggle-label">
+          <span class="bubbly-toggle-title">Minimal Header</span>
+          <span class="bubbly-toggle-hint">On: only the drag handle, title &amp; ⚙️ stay visible — the ✕ is tucked away below so the map gets more room.</span>
+        </div>
+        <label class="switch" for="mw-minimal-header-toggle">
+          <input type="checkbox" id="mw-minimal-header-toggle">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+      <button type="button" id="mw-settings-close-btn" class="btn btn-secondary btn-small hidden">✕ Close Map Window</button>
+    </div>
+
+    <div class="mw-settings-section">
+      <p class="mw-settings-section-title">Toolbar</p>
+      <div class="bubbly-toggle-row">
+        <div class="bubbly-toggle-label">
+          <span class="bubbly-toggle-title">Show Toolbar</span>
+          <span class="bubbly-toggle-hint">Hide the map picker &amp; zoom controls row, or bring it back.</span>
+        </div>
+        <label class="switch" for="mw-toolbar-hide-toggle">
+          <input type="checkbox" id="mw-toolbar-hide-toggle" checked>
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+      <div class="bubbly-toggle-row">
+        <div class="bubbly-toggle-label">
+          <span class="bubbly-toggle-title">Move Toolbar into Settings</span>
+          <span class="bubbly-toggle-hint">On: the map picker &amp; zoom controls move down here instead of sitting under the header.</span>
+        </div>
+        <label class="switch" for="mw-toolbar-move-toggle">
+          <input type="checkbox" id="mw-toolbar-move-toggle">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+      <div id="mw-toolbar-settings-slot" class="mw-toolbar-settings-slot hidden"></div>
+    </div>
+
+    <div class="mw-settings-section">
+      <p class="mw-settings-section-title">Map tools</p>
+      <div class="mw-settings-actions-row">
+        <button type="button" id="mw-paths-btn" class="btn btn-secondary btn-small" title="Trace a journey across the map — click to drop points, just like drawing a route in Google Maps. Zoom in first for pinpoint accuracy on small details. A finished path is locked: tap &quot;🔒 Edit&quot; on it to drag points, add points, or pin a symbol (castle, tree, ship...) to a point — then tap it again to lock it back up.">🛤️ Draw &amp; Manage Paths</button>
+        <button type="button" id="mw-symbols-btn" class="btn btn-secondary btn-small">📍 Place &amp; Manage Symbol Markers</button>
+      </div>
+    </div>
+
+    <div class="mw-settings-section">
+      <p class="mw-settings-section-title">Search glow timing</p>
+      <p class="storage-sync-hint">How long a path or symbol keeps glowing on the map after you search for it above.</p>
+      <div class="mw-fit-row">
+        <span class="mw-fit-label">Path glow</span>
+        <div class="mw-fit-segmented mw-glow-duration-segmented" role="group" aria-label="Path search glow duration" id="mw-path-glow-duration-group">
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="3" title="Glow for 3 seconds, then settle back down">3s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="6" title="Glow for 6 seconds, then settle back down">6s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="10" title="Glow for 10 seconds, then settle back down">10s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="20" title="Glow for 20 seconds, then settle back down">20s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="until-next" title="Keep glowing indefinitely until you search for another path">Until next search</button>
+        </div>
+      </div>
+      <div class="mw-fit-row">
+        <span class="mw-fit-label">Symbol glow</span>
+        <div class="mw-fit-segmented mw-glow-duration-segmented" role="group" aria-label="Symbol search glow duration" id="mw-symbol-glow-duration-group">
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="3" title="Glow for 3 seconds, then settle back down">3s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="6" title="Glow for 6 seconds, then settle back down">6s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="10" title="Glow for 10 seconds, then settle back down">10s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="20" title="Glow for 20 seconds, then settle back down">20s</button>
+          <button type="button" class="mw-fit-seg-btn" data-glow-duration="until-next" title="Keep glowing indefinitely until you search for another symbol">Until next search</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="mw-settings-section">
+      <p class="mw-settings-section-title">Window size &amp; fit</p>
+      <div class="mw-fit-row">
+        <span class="mw-fit-label">Fit</span>
+        <div class="mw-fit-segmented" role="group" aria-label="Map fit mode">
+          <button type="button" id="mw-fit-window-btn" class="mw-fit-seg-btn" title="Fill the window; drag or scroll to reach the rest of the map — nothing is ever cropped away">🗔 Window</button>
+          <button type="button" id="mw-fit-image-btn" class="mw-fit-seg-btn" title="Reshape the window to the map's own proportions">🖼️ Image</button>
+        </div>
+      </div>
+      <div id="mw-ratio-presets" class="mw-ratio-presets hidden" role="group" aria-label="Aspect ratio presets">
+        <button type="button" class="mw-ratio-preset-btn" data-ratio="auto" title="Reset to this map's own proportions">Auto</button>
+        <button type="button" class="mw-ratio-preset-btn" data-ratio="1" title="Square">1:1</button>
+        <button type="button" class="mw-ratio-preset-btn" data-ratio="1.3333333333333333" title="Classic 4:3">4:3</button>
+        <button type="button" class="mw-ratio-preset-btn" data-ratio="1.5" title="Photo 3:2">3:2</button>
+        <button type="button" class="mw-ratio-preset-btn" data-ratio="1.7777777777777777" title="Widescreen 16:9">16:9</button>
+      </div>
+      <p class="storage-sync-hint">In "Image" mode, drag the ⤡ handle at the map's bottom-right corner — sideways to resize the window's width, up/down to resize its height — or just tap a ratio above for a common shape. "Auto" snaps back to the map's own proportions.</p>
+    </div>
+
+    <div class="mw-settings-section">
+      <p class="mw-settings-section-title">Map image</p>
+      <p class="storage-sync-hint">Upload a custom map image (PNG, JPG, WEBP). It's added to the dropdown above and, by default, stored in this browser only. Uploading a PNG previously exported below auto-restores its paths &amp; symbols as editable data.</p>
+      <div class="mw-upload-row">
+        <input type="text" id="mw-upload-name-input" class="mw-upload-name-input" placeholder="Map name (e.g. got-westeros)" maxlength="60">
+        <button type="button" id="mw-upload-btn" class="btn btn-secondary btn-small">Upload Image…</button>
+      </div>
+      <input type="file" id="mw-file-input" accept="image/png,image/jpeg,image/webp" class="hidden">
+      <p id="mw-upload-status" class="storage-sync-hint hidden"></p>
+
+      <div class="mw-folder-row">
+        <button type="button" id="mw-choose-folder-btn" class="btn btn-secondary btn-small">🗂️ Connect Local Folder…</button>
+        <button type="button" id="mw-reconnect-folder-btn" class="btn btn-secondary btn-small hidden">🔌 Reconnect Folder</button>
+      </div>
+      <p id="mw-folder-status" class="storage-sync-hint">Not connected — map images are stored in browser storage only.</p>
+
+      <button type="button" id="mw-save-image-btn" class="btn btn-secondary btn-small" disabled>💾 Save Map Image (bakes in markers/paths/symbols)</button>
+      <p id="mw-save-status" class="storage-sync-hint hidden"></p>
+
+      <button type="button" id="mw-export-data-btn" class="btn btn-secondary btn-small" disabled title="Writes this map's image and its &lt;mapId&gt;.json (markers, paths, symbols, aspect ratio) to whichever destination(s) are ticked below. With neither ticked (or nothing available), downloads the .json instead.">📦 Export Map Data</button>
+      <span class="export-dest-group">
+        <label class="export-dest-check" title="Choose a folder on this device to save into">
+          <input type="checkbox" id="mw-export-local-checkbox" checked><span>Local folder</span>
+        </label>
+        <label class="export-dest-check hidden" id="mw-export-drive-check-wrap" title="Also save a copy to your connected Google Drive">
+          <input type="checkbox" id="mw-export-drive-checkbox"><span>Save to Drive</span>
+        </label>
+      </span>
+      <div class="mw-folder-row hidden" id="mw-export-drive-folder-row">
+        <select id="mw-export-drive-folder-select" class="mw-region-select" title="Which Google Drive folder to export into"></select>
+      </div>
+      <p id="mw-export-data-status" class="storage-sync-hint hidden"></p>
+
+      <p class="mw-settings-section-title">Import a map bundle</p>
+      <p class="storage-sync-hint">Bring in a map (image + its <code>.json</code> metadata) exported from this app on another device — its paths, symbols, and markers come back fully editable, not flattened. In a picker, select both the image and the <code>.json</code> file together (ctrl/cmd-click to select two files).</p>
+      <div class="mw-folder-row">
+        <button type="button" id="mw-import-disk-btn" class="btn btn-secondary btn-small">📥 Import from Disk…</button>
+        <button type="button" id="mw-import-drive-browse-btn" class="btn btn-secondary btn-small">📂 Browse Drive Folder…</button>
+      </div>
+      <p class="storage-sync-hint">"Browse Drive Folder" opens Google's own file browser so you can navigate into <em>any</em> folder in your Drive — including ones you made yourself outside this app — and pick the pair directly. That's the one to use if a map set you saved into a Drive folder isn't showing up any other way.</p>
+      <input type="file" id="mw-import-files-input" accept="image/png,image/jpeg,image/webp,application/json,.json" multiple class="hidden">
+      <div class="mw-folder-row">
+        <button type="button" id="mw-import-drive-btn" class="btn btn-secondary btn-small">☁️ Import from Drive (app-saved)…</button>
+      </div>
+      <div class="mw-folder-row">
+        <select id="mw-import-drive-select" class="mw-region-select hidden"></select>
+        <button type="button" id="mw-import-drive-confirm-btn" class="btn btn-secondary btn-small hidden">Import Selected</button>
+      </div>
+      <p id="mw-import-status" class="storage-sync-hint hidden"></p>
+
+      <button type="button" id="mw-delete-map-btn" class="btn btn-danger btn-small">🗑️ Delete Current Map</button>
+    </div>
+  </div>
+
+  <div id="mw-paths-panel" class="mw-options-panel mw-paths-panel hidden">
+    <div class="mw-paths-panel-head">
+      <div class="mw-draw-row">
+        <button type="button" id="mw-draw-path-btn" class="btn btn-secondary btn-small" title="Trace a journey across the map — click to drop points, just like drawing a route in Google Maps. Zoom in first for pinpoint accuracy on small details.">✏️ Draw New Path</button>
+        <button type="button" id="mw-draft-color-btn" class="mw-path-swatch" title="Choose path colour" aria-label="Choose path colour"></button>
+      </div>
+    </div>
+    <p id="mw-draw-hint" class="mw-draw-hint hidden"></p>
+    <ul id="mw-paths-list" class="mw-paths-list"></ul>
+    <p id="mw-paths-empty" class="mw-paths-empty">No paths yet — draw one to trace a journey across this map.</p>
+  </div>
+
+  <div id="mw-symbols-panel" class="mw-options-panel mw-symbols-panel hidden">
+    <div class="mw-symbols-panel-head">
+      <button type="button" id="mw-place-symbol-btn" class="btn btn-secondary btn-small">📍 Place Symbol</button>
+    </div>
+    <p id="mw-symbol-hint" class="mw-draw-hint hidden"></p>
+    <ul id="mw-symbols-list" class="mw-paths-list"></ul>
+    <p id="mw-symbols-empty" class="mw-paths-empty">No symbols placed yet — pick an icon, then click anywhere on the map to pin it there.</p>
+  </div>
+
+  <div id="mw-folder-reconnect-banner" class="mw-folder-reconnect-banner hidden">
+    <span>🔌 Map folder disconnected — reconnect to keep saving images to it.</span>
+    <button type="button" id="mw-reconnect-banner-btn" class="btn btn-secondary btn-small">Reconnect</button>
+  </div>
+
+  <div id="map-viewport" class="map-viewport">
+    <div id="map-canvas-container" class="map-canvas-container">
+      <img id="active-map-image" class="active-map-image" alt="" draggable="false">
+      <div id="map-markers-layer" class="map-markers-layer" aria-hidden="true"></div>
+      <svg id="map-paths-layer" class="map-paths-layer" aria-hidden="true"></svg>
+      <div id="map-symbols-layer" class="map-symbols-layer" aria-hidden="true"></div>
+    </div>
+
+    <!-- Minimalist map search — invisible until the cursor rests over the
+         top strip of the map (or the box is focused), then fades in as a
+         slim glass pill. Searches the active map's path & symbol names;
+         picking a result pans/zooms to it and makes it glow — a flowing
+         directional trail for paths, a soft pulse for symbols. See the
+         MAP SEARCH block in map-window.js. -->
+    <div id="mw-map-search-wrap" class="mw-map-search-wrap">
+      <div class="mw-map-search">
+        <svg class="mw-map-search-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false">
+          <path d="M10.5 3a7.5 7.5 0 1 0 4.65 13.4l5.23 5.22a1 1 0 0 0 1.42-1.42l-5.23-5.23A7.5 7.5 0 0 0 10.5 3Zm-5.5 7.5a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0Z" fill="currentColor"/>
+        </svg>
+        <input type="text" id="mw-map-search-input" class="mw-map-search-input" placeholder="Search paths &amp; symbols…" autocomplete="off" spellcheck="false" aria-label="Search paths and symbols on this map">
+        <button type="button" id="mw-map-search-clear" class="mw-map-search-clear hidden" title="Clear search" aria-label="Clear search">✕</button>
+      </div>
+      <ul id="mw-map-search-results" class="mw-map-search-results hidden"></ul>
+    </div>
+
+    <p id="mw-empty-state" class="mw-empty-state">No map loaded — pick one above or upload your own via ⚙️.</p>
+    <div id="mw-resize-handle" class="mw-resize-handle hidden" title="Drag to resize — width, height &amp; aspect ratio">
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+        <path d="M14 2 L2 14 M14 7 L7 14 M14 12 L12 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div id="mw-resize-tooltip" class="mw-resize-tooltip hidden"></div>
+  </div>
+</div>
+
+<!-- ▶ FLOATING YOUTUBE WINDOW — a minimalist, detachable YouTube mini-player.
+     Gated behind the "YouTube Window" master toggle
+     (#youtube-window-toggle-btn), same pattern as the Audio and Map
+     windows above. Hidden by default; all behavior lives in
+     youtube-window.js (loaded after map-window.js). Draggable via the
+     header bar, resizable via the corner handle, position/size restored
+     from localStorage on load. Search results render right here (via the
+     YouTube Data API, using a free key the person supplies once and
+     youtube-window.js stores in localStorage) — nothing ever opens in a
+     new tab; picking a result plays it in the same window. -->
+<div id="vocab-youtube-window" class="vocab-youtube-window hidden" aria-hidden="true">
+  <div class="yw-header" id="yw-drag-handle">
+    <div class="yw-header-main">
+      <span class="yw-drag-grip" id="yw-drag-grip" aria-hidden="true" title="Drag to move">⠿</span>
+      <span id="yw-play-dot" class="yw-play-dot hidden" title="Playing">🔊</span>
+      <span id="yw-title" class="yw-title">YouTube</span>
+    </div>
+    <div class="yw-header-actions">
+      <div class="yw-volume-control" id="yw-volume-control" data-compact-key="volume">
+        <button type="button" id="yw-mute-btn" class="icon-btn" title="Mute" aria-label="Mute" aria-pressed="false">🔊</button>
+        <input type="range" id="yw-volume-slider" class="yw-volume-slider" min="0" max="100" step="1" value="100" aria-label="YouTube volume" title="Volume">
+      </div>
+      <button type="button" id="yw-loop-btn" class="icon-btn" title="Loop this video: off" aria-pressed="false" aria-label="Loop this video" data-compact-key="loop">🔁</button>
+      <button type="button" id="yw-open-external-btn" class="icon-btn" title="Open on YouTube.com — for Like, Subscribe, Save, Download, and everything else only Google's own site can do" aria-label="Open this video on YouTube.com" disabled data-compact-key="external">↗</button>
+      <!-- Playlist Part 2B1 — "+ Add to Playlist" for whatever's currently
+           playing. Wrapped in a position:relative div so the picker
+           popover (built in youtube-window.js) can anchor under it, same
+           in-flow approach as the ⋮ playlist-row menu. Disabled/enabled
+           the same way #yw-open-external-btn already is. -->
+      <div class="yw-header-add-wrap" id="yw-header-add-wrap" data-compact-key="add">
+        <button type="button" id="yw-add-current-btn" class="icon-btn" title="Add to Playlist" aria-label="Add current video to a playlist" aria-haspopup="true" aria-expanded="false" disabled>＋</button>
+      </div>
+      <button type="button" id="yw-playlists-btn" class="icon-btn" title="My Playlists" aria-label="My Playlists" aria-pressed="false" data-compact-key="playlists">🎵</button>
+      <!-- Part 6 — layout mode. Player-focused (default) always shows the
+           video when a track starts; Playlist-focused keeps the playlist
+           list on screen instead, with the docked transport bar (below)
+           supplying playback controls either way. Display-only — never
+           changes what plays. -->
+      <button type="button" id="yw-layout-toggle-btn" class="icon-btn" title="Layout: Player-focused — click for Playlist-focused" aria-label="Switch to playlist-focused layout" aria-pressed="false" data-compact-key="layout">▣</button>
+      <!-- Compact Mode (Settings > Compact Mode) always keeps ⚙ itself
+           reachable — it's deliberately never gated behind its own
+           tick-list, or turning Compact Mode on could lock the panel
+           that turns it back off out of reach. It still only appears on
+           hover, same as everything else in the header, once Compact
+           Mode is on (see .yw-compact rules in youtube-window.css). -->
+      <button type="button" id="yw-settings-btn" class="icon-btn" title="YouTube search settings" aria-label="YouTube search settings" aria-haspopup="true" aria-expanded="false">⚙</button>
+      <button type="button" id="yw-hide-btn" class="icon-btn" title="Hide window — keeps playing in the background" aria-label="Hide YouTube window" data-compact-key="hide">▤</button>
+      <button type="button" id="yw-close-btn" class="icon-btn" title="Close — stops playback" aria-label="Close YouTube window" data-compact-key="close">✕</button>
+    </div>
+  </div>
+
+  <div id="yw-settings-panel" class="yw-settings-panel hidden">
+    <!-- ---------------------------------------------------------------
+         HEADER BAR — standalone toggle, independent of Compact Mode.
+         When on, the header is invisible (not even a sliver) until the
+         mouse moves over where it sits at the top of the window; move
+         away and it hides again. Reuses the same storage flag
+         (compactSettings.headerBarMode / #yw-compact-header-bar-toggle)
+         Compact Mode's own "Classic header bar" option used to live
+         under, but applyCompactMode() now applies the .yw-compact-bar
+         class off this toggle alone — Compact Mode no longer needs to
+         be on for it to take effect. See youtube-window.js and the
+         .yw-compact-bar rules in youtube-window.css. ---------------- -->
+    <div class="yw-settings-section" id="yw-header-bar-settings-section">
+      <p class="yw-settings-label">Header Bar</p>
+      <div class="bubbly-toggle-row">
+        <div class="bubbly-toggle-label">
+          <span class="bubbly-toggle-title">Auto-hide header (hover to reveal)</span>
+          <span class="bubbly-toggle-hint">Off (default): the header is always visible. On: the header has zero hint of itself (nothing at all, not even a sliver) until your mouse moves over where it sits, right at the top of the window — then it appears with the title and buttons, and hides again the instant your mouse leaves. Works whether or not Compact Mode below is on.</span>
+        </div>
+        <label class="switch" for="yw-compact-header-bar-toggle">
+          <input type="checkbox" id="yw-compact-header-bar-toggle">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+    </div>
+    <hr class="yw-settings-divider">
+
+    <!-- ---------------------------------------------------------------
+         PLAYBACK CONTROLS OVERLAY — the Now Playing / progress bar /
+         shuffle-prev-play-next-repeat strip docked over the bottom of
+         the video while a playlist track is loaded (built by
+         ensureTransportBar() in youtube-window.js). Off (default): the
+         overlay stays invisible until your mouse is over the window,
+         then fades in — it no longer sits on screen the whole time. On:
+         it's hidden permanently, hover or not. Either way the playlist
+         keeps playing; this only affects whether the overlay is shown. -->
+    <div class="yw-settings-section" id="yw-transport-hide-settings-section">
+      <p class="yw-settings-label">Playback Controls Overlay</p>
+      <div class="bubbly-toggle-row">
+        <div class="bubbly-toggle-label">
+          <span class="bubbly-toggle-title">Permanently hide playback controls overlay</span>
+          <span class="bubbly-toggle-hint">Off (default): the Now Playing / progress / shuffle-prev-play-next-repeat strip over the video only appears while your mouse is over the window, and fades away when it leaves. On: that overlay never appears at all, even on hover — playback and the header controls above are unaffected either way.</span>
+        </div>
+        <label class="switch" for="yw-transport-hide-toggle">
+          <input type="checkbox" id="yw-transport-hide-toggle">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+    </div>
+    <hr class="yw-settings-divider">
+
+    <!-- ---------------------------------------------------------------
+         COMPACT MODE — collapses the header down to just ⚙ (plus
+         whatever's ticked below), each only appearing on hover, and
+         tucks the search bar away behind the "Focus YouTube Window
+         Search Bar" shortcut. See the "Compact Mode" block in
+         youtube-window.js and the .yw-compact rules in
+         youtube-window.css. --------------------------------------- -->
+    <div class="yw-settings-section" id="yw-compact-settings-section">
+      <p class="yw-settings-label">Compact Mode</p>
+      <div class="bubbly-toggle-row">
+        <div class="bubbly-toggle-label">
+          <span class="bubbly-toggle-title">Enable Compact Mode</span>
+          <span class="bubbly-toggle-hint">The video fills the whole window — no header or footer bar. Controls float on top of it instead, tucked into the top-right corner (out of the way of YouTube's own bottom controls) and only appear when you hover/tap the small grip there, drag it, or press the search shortcut.</span>
+        </div>
+        <label class="switch" for="yw-compact-mode-toggle">
+          <input type="checkbox" id="yw-compact-mode-toggle">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+
+      <div id="yw-compact-options" class="yw-compact-options hidden">
+        <p class="yw-settings-hint">⚙ always stays reachable on hover so you can get back in here. Everything below only applies while Compact Mode is on.</p>
+
+        <p class="yw-settings-label yw-compact-sublabel">Header buttons allowed in compact mode</p>
+        <p class="yw-settings-hint">Ticked buttons appear right next to ⚙ when you hover the header. Unticked ones stay tucked away — use the quick actions below instead.</p>
+        <div class="yw-compact-tick-list" id="yw-compact-tick-list">
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="volume" checked><span>🔊 Volume</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="loop" checked><span>🔁 Loop</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="external" checked><span>↗ Open on YouTube.com</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="add" checked><span>＋ Add to Playlist</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="playlists" checked><span>🎵 My Playlists</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="layout" checked><span>▣ Layout</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="hide" checked><span>▤ Hide Window</span></label>
+          <label class="yw-compact-tick"><input type="checkbox" data-compact-tick="close"><span>✕ Close Window</span></label>
+        </div>
+        <div class="yw-compact-quick-actions" id="yw-compact-quick-actions">
+          <button type="button" id="yw-compact-hide-btn" class="btn btn-secondary btn-small">▤ Hide Window</button>
+          <button type="button" id="yw-compact-close-btn" class="btn btn-secondary btn-small">✕ Close Window</button>
+        </div>
+
+        <hr class="yw-settings-divider">
+
+        <p class="yw-settings-label yw-compact-sublabel">Search bar</p>
+        <p class="yw-settings-hint">Only appears when you press “Focus YouTube Window Search Bar” — set that key in ⌨️ Keyboard Shortcuts. Choose when it disappears again if you don't end up searching.</p>
+        <div class="yw-compact-tick-list yw-compact-radio-list" id="yw-compact-hide-mode-group" role="radiogroup" aria-label="Search bar auto-hide behavior">
+          <label class="yw-compact-tick"><input type="radio" name="yw-compact-hide-mode" id="yw-compact-hide-mode-timer" value="timer" checked><span>Auto-hide after a delay</span></label>
+          <label class="yw-compact-tick"><input type="radio" name="yw-compact-hide-mode" id="yw-compact-hide-mode-search" value="onlyAfterSearch"><span>Only after search</span></label>
+        </div>
+        <div id="yw-compact-delay-row" class="yw-compact-delay-row">
+          <input type="range" id="yw-compact-delay-slider" class="yw-compact-delay-slider" min="5" max="120" step="1" value="10" aria-label="Search bar auto-hide delay, in seconds, from 5 seconds to 2 minutes">
+          <span id="yw-compact-delay-value" class="yw-compact-delay-value">10s</span>
+        </div>
+      </div>
+    </div>
+    <hr class="yw-settings-divider">
+
+    <div class="yw-settings-row yw-stay-tab-row" id="yw-stay-tab-row" title="When off (default): picking a video opens it on the YouTube.com tab, its link is sent back here, then that tab closes and you're returned to this app. When on: picking a video never opens it there — only its link is copied back here — and the YouTube.com tab stays open on the results page so you can keep picking more videos from it.">
+      <label class="switch yw-stay-tab-switch" for="yw-stay-tab-toggle">
+        <input type="checkbox" id="yw-stay-tab-toggle">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+      </label>
+      <span class="yw-stay-tab-label">Keep YouTube tab open (copy link only)</span>
+    </div>
+    <p class="yw-settings-hint">Off: picking a video plays it there, then that tab closes and you land back here. On: the video never opens there — just its link comes back here — and the tab stays open so you can pick another right away.</p>
+    <hr class="yw-settings-divider">
+    <label for="yw-api-key-input" class="yw-settings-label">YouTube Data API key</label>
+    <div class="yw-settings-row">
+      <input type="password" id="yw-api-key-input" class="yw-api-key-input" placeholder="Paste your API key…" autocomplete="off" spellcheck="false">
+      <button type="button" id="yw-api-key-save-btn" class="btn btn-secondary btn-small">Save</button>
+    </div>
+    <p class="yw-settings-hint">Needed once so search results can load right here instead of leaving the app. Free — in <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> enable "YouTube Data API v3" and create a key. Stored only in this browser.</p>
+    <p id="yw-api-key-status" class="yw-settings-hint hidden"></p>
+    <div id="yw-quota-status" class="yw-quota-status" aria-live="polite"></div>
+  </div>
+
+  <div class="yw-body" id="yw-body">
+    <div id="yw-video-wrap" class="yw-video-wrap hidden"></div>
+    <div id="yw-results" class="yw-results hidden"></div>
+    <div id="yw-channel-detail" class="yw-channel-detail hidden"></div>
+    <!-- Playlist Part 2A — library ("My Playlists") and playlist detail
+         views. Two more siblings in the same show-one-hide-the-rest
+         group as yw-results/yw-channel-detail above, toggled by the same
+         setView() in youtube-window.js. -->
+    <div id="yw-playlists" class="yw-playlists hidden"></div>
+    <div id="yw-playlist-detail" class="yw-playlist-detail hidden"></div>
+    <div id="yw-empty-state" class="yw-empty-state">
+      <span class="yw-empty-icon" aria-hidden="true">▶️</span>
+      <p id="yw-empty-state-text">Search YouTube below, or paste a video link — it'll play right here with full controls.</p>
+    </div>
+    <div id="yw-resize-handle" class="yw-resize-handle" title="Drag to resize">
+      <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+
+        <path d="M14 2 L2 14 M14 7 L7 14 M14 12 L12 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div id="yw-resize-tooltip" class="yw-resize-tooltip hidden"></div>
+  </div>
+
+  <div class="yw-footer" id="yw-footer">
+    <!-- Compact Mode (Settings > Compact Mode) — everything below that's
+         about typing/picking a search stays grouped in this one wrapper
+         so it can be shown/hidden as a unit: hidden by default in
+         compact mode, revealed only by the "Focus YouTube Window Search
+         Bar" shortcut (see focusSearch() in youtube-window.js), then
+         auto-hidden again per the delay/"only after search" choice in
+         ⚙ Settings. #yw-status stays OUTSIDE this wrapper on purpose —
+         playback/error status lines (e.g. "Error 153") should still be
+         readable even while the search area itself is tucked away. -->
+    <div id="yw-footer-search-area" class="yw-footer-search-area">
+      <!-- Videos / Channels search-mode tabs (Part 4). Each keeps its own
+           state object (searchState / channelSearchState) in youtube-window.js
+           — switching tabs never clears or re-fetches the other's results. -->
+      <div class="yw-search-tabs" id="yw-search-tabs" role="tablist" aria-label="Search mode">
+        <button type="button" id="yw-tab-videos-btn" class="yw-tab-btn active" role="tab" aria-selected="true">🎬 Videos</button>
+        <button type="button" id="yw-tab-channels-btn" class="yw-tab-btn" role="tab" aria-selected="false">📺 Channels</button>
+      </div>
+      <form id="yw-search-form" class="yw-search-form">
+        <input type="text" id="yw-search-input" class="yw-search-input" placeholder="Search YouTube…" autocomplete="off" spellcheck="false" aria-label="Search YouTube or paste a video link">
+        <button type="submit" id="yw-search-btn" class="yw-search-btn" title="Search / load link" aria-label="Search or load link">🔎</button>
+        <button type="button" id="yw-search-external-btn" class="yw-search-btn yw-search-external-btn" title="Search this on YouTube.com in a new tab — pick a video there and it's brought back here automatically (requires the AI Bridge extension)" aria-label="Search on YouTube.com in a new tab">🌐</button>
+      </form>
+      <button type="button" id="yw-channel-toggle-btn" class="yw-channel-toggle-btn">📺 Channel: oldest / newest video ▾</button>
+      <div id="yw-channel-form" class="yw-channel-form hidden">
+        <input type="text" id="yw-channel-input" class="yw-search-input" placeholder="Channel name, @handle, or URL…" autocomplete="off" spellcheck="false" aria-label="Channel name or URL">
+        <button type="button" id="yw-channel-oldest-btn" class="btn btn-secondary btn-small" data-order="oldest">Oldest</button>
+        <button type="button" id="yw-channel-newest-btn" class="btn btn-secondary btn-small" data-order="newest">Newest</button>
+      </div>
+    </div>
+    <p id="yw-status" class="yw-status hidden"></p>
+  </div>
+</div>
+
+<footer class="site-footer">
+  <p>Stored on your device · <span id="footer-total">0</span> words registered</p>
+</footer>
+
+<script src="wallpaper-folder-service.js"></script>
+<script src="wallpaper-tone-contrast.js"></script>
+<script src="wallpaper-adaptive-text.js"></script>
+<script src="backup-manager.js"></script>
+<script src="script.js"></script>
+<!-- Twemoji: renders every map symbol (and country flag) as a crisp,
+     full-colour SVG image instead of relying on whatever emoji font the
+     visitor's OS happens to ship — that's what keeps flags looking like
+     actual flags and professions/activities looking richly illustrated
+     on every platform, and it's also what map-window.js uses to fix the
+     "symbol renders as a bare number" bug (see MW_EMOJI helpers there).
+     Loaded from cdnjs.cloudflare.com first since this page already
+     trusts that host (see the jsPDF <script> above) — most likely to
+     get through unblocked. onerror falls back to jsDelivr's mirror of
+     the same library in case cdnjs itself is ever unreachable. If both
+     fail, map-window.js quietly degrades every symbol to the plain
+     Unicode character instead of breaking anything. -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/twemoji.min.js"
+  onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/@twemoji/api@latest/dist/twemoji.min.js';s.crossOrigin='anonymous';this.after(s);"></script>
+<script src="map-symbols-data.js"></script>
+<script src="map-window.js"></script>
+<script src="youtube-playlist-folder-service.js"></script>
+<script src="youtube-window.js"></script>
+<script src="perf-monitor.js"></script>
+</body>
+</html>

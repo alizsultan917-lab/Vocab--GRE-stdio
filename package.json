@@ -1,0 +1,16 @@
+{
+  "name": "literary-vocabulary-register",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Collect and revisit GRE and literary vocabulary with example sentences, focus hide/reveal study mode, adaptive recall quizzes, and friendly practice notifications.",
+  "main": "server.js",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node --check server.js",
+    "lint": "node --check server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
