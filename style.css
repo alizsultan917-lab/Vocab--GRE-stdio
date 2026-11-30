@@ -7388,3 +7388,139 @@ body.bubbly-mode .pair-card-visual {
   backdrop-filter: blur(10px);
 }
 
+/* ---------- Reading Section ---------- */
+.reading-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.reading-filter-row {
+  margin-top: 0.75rem;
+  align-items: flex-end;
+}
+
+.reading-source-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.reading-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.reading-card {
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.reading-card--difficult {
+  border-left: 4px solid #d97706;
+}
+
+.reading-word-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.55rem;
+}
+
+.reading-word-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.reading-source-pill {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-color-pale) 80%, #ffffff);
+  color: var(--accent-color-deep);
+  border: 1px solid color-mix(in srgb, var(--accent-color-soft) 55%, var(--border));
+}
+
+.reading-word-title-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font-family: 'Fraunces', Georgia, serif;
+  font-size: 1.32rem;
+  font-weight: 700;
+  color: var(--blue-deep);
+  text-align: left;
+}
+
+.reading-word-title-btn.word-focus-clickable {
+  cursor: pointer;
+  border-radius: 10px;
+  padding: 0.16rem 0.48rem;
+  margin: -0.16rem -0.48rem;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.reading-word-title-btn.word-focus-clickable:hover {
+  background: color-mix(in srgb, var(--accent-color-pale) 75%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color-soft) 45%, transparent);
+}
+
+.reading-word-title-btn.word-is-revealed .word-focus-cue {
+  background: #e7f3ec;
+  color: var(--green);
+}
+
+.reading-word-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.reading-content-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.reading-defs-group .def-bucket + .def-bucket {
+  margin-top: 0.45rem;
+}
+
+.reading-pair-title-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  font-family: inherit;
+}
+
+.reading-pair-title-btn.word-focus-clickable {
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 0.12rem 0.42rem;
+  margin: -0.12rem -0.42rem;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.reading-pair-title-btn.word-focus-clickable:hover {
+  background: color-mix(in srgb, var(--accent-color-pale) 75%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color-soft) 45%, transparent);
+}
+
+.reading-images-row {
+  margin-top: 0.35rem;
+}
+
+

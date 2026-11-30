@@ -1052,6 +1052,10 @@
       <span class="section-tab-label">Difficult</span>
       <span id="nav-difficult-count" class="section-tab-badge">0</span>
     </button>
+    <button type="button" id="nav-tab-reading" class="section-tab-btn" role="tab" aria-selected="false" data-section="reading">
+      <span class="section-tab-icon" aria-hidden="true">📚</span>
+      <span class="section-tab-label">Reading</span>
+    </button>
   </nav>
 
   <!-- ADD ENTRY FORM -->
@@ -1873,6 +1877,57 @@
     </div>
 
     <div id="difficult-items-list" class="difficult-items-list"></div>
+  </section>
+
+  <!-- READING SECTION (Distraction-free reading across Words, GRE Pairs, and Difficult Words) -->
+  <section id="reading-section" class="reading-section hidden" aria-label="Reading Mode">
+    <div class="card reading-header-card">
+      <div class="section-header-row">
+        <div>
+          <h2><span aria-hidden="true">📚</span> Reading</h2>
+          <p class="section-subtitle">Focused, clutter-free reading across your words, GRE pairs, and difficult list.</p>
+        </div>
+        <div class="entries-visibility-cluster">
+          <div class="entries-toggle-group focus-hide-toggle-group" title="Focus Hide: hide all definitions and sentences until you click a word or pair">
+            <label class="switch entries-toggle-switch" for="reading-focus-hide-toggle">
+              <input type="checkbox" id="reading-focus-hide-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+            <span class="entries-toggle-label">Focus hide</span>
+          </div>
+          <span id="reading-summary-badge" class="entry-count">0 items</span>
+        </div>
+      </div>
+
+      <div class="filter-row reading-filter-row">
+        <div class="reading-source-chips" id="reading-source-chips" role="group" aria-label="Reading source">
+          <button type="button" class="pair-filter-chip active" data-reading-source="all">All</button>
+          <button type="button" class="pair-filter-chip" data-reading-source="words">📖 Words</button>
+          <button type="button" class="pair-filter-chip" data-reading-source="pairs">⚖️ GRE Pairs</button>
+          <button type="button" class="pair-filter-chip" data-reading-source="difficult">🦉 Difficult</button>
+        </div>
+        <div class="filter-field" id="reading-book-filter-wrap">
+          <label for="reading-book-filter">Book</label>
+          <select id="reading-book-filter">
+            <option value="">— All Books —</option>
+          </select>
+        </div>
+        <div class="filter-field filter-field-grow">
+          <label for="reading-search-input">Search</label>
+          <input type="text" id="reading-search-input" placeholder="Search word, definition, sentence, or nuance…">
+        </div>
+      </div>
+
+      <div class="visibility-controls-bar" id="reading-visibility-bar">
+        <span class="visibility-bar-label">Quick Visibility:</span>
+        <button type="button" id="reading-toggle-defs-btn" class="btn btn-secondary btn-small visibility-pill-btn">👁️ Hide Definitions</button>
+        <button type="button" id="reading-toggle-sents-btn" class="btn btn-secondary btn-small visibility-pill-btn">💬 Hide Sentences</button>
+        <span class="visibility-bar-hint">Tip: Turn on Focus Hide, then click any word or pair to light it up and reveal its meaning.</span>
+      </div>
+    </div>
+
+    <div id="reading-items-list" class="reading-items-list"></div>
+    <div id="reading-pager" class="table-pager hidden"></div>
   </section>
 
 </main>

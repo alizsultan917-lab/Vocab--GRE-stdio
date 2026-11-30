@@ -14563,7 +14563,7 @@ function toggleWordFocusReveal(entryId, wordElement, reRenderFn) {
       justRevealedEntryIds.delete(entryId);
       document
         .querySelectorAll(
-          `.word-cell[data-id="${entryId}"].word-reveal-lighting, .sentence-card-word-btn[data-id="${entryId}"].word-reveal-lighting`
+          `.word-cell[data-id="${entryId}"].word-reveal-lighting, .sentence-card-word-btn[data-id="${entryId}"].word-reveal-lighting, .reading-word-title-btn[data-id="${entryId}"].word-reveal-lighting`
         )
         .forEach((el) => el.classList.remove("word-reveal-lighting"));
     }, 550);
@@ -14576,6 +14576,7 @@ const navTabSentences = document.getElementById("nav-tab-sentences");
 const navTabQuiz = document.getElementById("nav-tab-quiz");
 const navTabPairs = document.getElementById("nav-tab-pairs");
 const navTabDifficult = document.getElementById("nav-tab-difficult");
+const navTabReading = document.getElementById("nav-tab-reading");
 const navSentencesCount = document.getElementById("nav-sentences-count");
 const navQuizDueCount = document.getElementById("nav-quiz-due-count");
 const navPairsCount = document.getElementById("nav-pairs-count");
@@ -14588,13 +14589,22 @@ const sentencesSectionEl = document.getElementById("sentences-section");
 const quizSectionEl = document.getElementById("quiz-section");
 const pairsSectionEl = document.getElementById("pairs-section");
 const difficultSectionEl = document.getElementById("difficult-section");
+const readingSectionEl = document.getElementById("reading-section");
 
 const focusHideToggle = document.getElementById("focus-hide-toggle");
 const sentFocusModeToggle = document.getElementById("sent-focus-mode-toggle");
+const readingFocusHideToggle = document.getElementById("reading-focus-hide-toggle");
 const tableToggleDefsBtn = document.getElementById("table-toggle-defs-btn");
 const tableToggleSentsBtn = document.getElementById("table-toggle-sents-btn");
 const sentToggleDefsBtn = document.getElementById("sent-toggle-defs-btn");
 const sentToggleSentsBtn = document.getElementById("sent-toggle-sents-btn");
+const readingToggleDefsBtn = document.getElementById("reading-toggle-defs-btn");
+const readingToggleSentsBtn = document.getElementById("reading-toggle-sents-btn");
+const readingBookFilter = document.getElementById("reading-book-filter");
+const readingSearchInput = document.getElementById("reading-search-input");
+const readingItemsList = document.getElementById("reading-items-list");
+const readingPager = document.getElementById("reading-pager");
+const readingSummaryBadge = document.getElementById("reading-summary-badge");
 
 const sentencesSummaryBadge = document.getElementById("sentences-summary-badge");
 const sentencesSectionForm = document.getElementById("sentences-section-form");
@@ -14632,14 +14642,15 @@ const notifStatusMsg = document.getElementById("notif-status-msg");
 function syncVisibilityControlsUI() {
   if (focusHideToggle) focusHideToggle.checked = focusHideMode;
   if (sentFocusModeToggle) sentFocusModeToggle.checked = focusHideMode;
+  if (readingFocusHideToggle) readingFocusHideToggle.checked = focusHideMode;
 
-  [tableToggleDefsBtn, sentToggleDefsBtn].forEach((btn) => {
+  [tableToggleDefsBtn, sentToggleDefsBtn, readingToggleDefsBtn].forEach((btn) => {
     if (!btn) return;
     btn.classList.toggle("is-toggled-off", hideDefinitionsPref);
     btn.textContent = hideDefinitionsPref ? "👁️ Show Definitions" : "👁️ Hide Definitions";
   });
 
-  [tableToggleSentsBtn, sentToggleSentsBtn].forEach((btn) => {
+  [tableToggleSentsBtn, sentToggleSentsBtn, readingToggleSentsBtn].forEach((btn) => {
     if (!btn) return;
     btn.classList.toggle("is-toggled-off", hideSentencesPref);
     btn.textContent = hideSentencesPref ? "💬 Show Sentences" : "💬 Hide Sentences";
@@ -14652,6 +14663,11 @@ function setFocusHideMode(enabled) {
     revealedEntryIds.clear();
     lightingEntryIds.clear();
     justRevealedEntryIds.clear();
+    if (typeof readingRevealedPairIds !== "undefined") {
+      readingRevealedPairIds.clear();
+      readingLightingPairIds.clear();
+      readingJustRevealedPairIds.clear();
+    }
   }
   try {
     localStorage.setItem(FOCUS_HIDE_STORAGE_KEY, focusHideMode ? "on" : "off");
@@ -14661,6 +14677,7 @@ function setFocusHideMode(enabled) {
   syncVisibilityControlsUI();
   renderTable();
   if (activeAppSection === "sentences") renderSentencesSection();
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") renderReadingSection();
 }
 
 function toggleHideDefinitionsPref() {
@@ -14673,6 +14690,7 @@ function toggleHideDefinitionsPref() {
   syncVisibilityControlsUI();
   renderTable();
   if (activeAppSection === "sentences") renderSentencesSection();
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") renderReadingSection();
 }
 
 function toggleHideSentencesPref() {
@@ -14685,6 +14703,7 @@ function toggleHideSentencesPref() {
   syncVisibilityControlsUI();
   renderTable();
   if (activeAppSection === "sentences") renderSentencesSection();
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") renderReadingSection();
 }
 
 function updateSectionNavBadges() {
@@ -14705,7 +14724,7 @@ function updateSectionNavBadges() {
 }
 
 function switchAppSection(section) {
-  if (!["words", "sentences", "quiz", "pairs", "difficult"].includes(section)) return;
+  if (!["words", "sentences", "quiz", "pairs", "difficult", "reading"].includes(section)) return;
   if (section === "difficult" && typeof getDifficultWordsMode === "function" && !getDifficultWordsMode()) {
     section = "words";
   }
@@ -14716,6 +14735,7 @@ function switchAppSection(section) {
   const isQuiz = section === "quiz";
   const isPairs = section === "pairs";
   const isDifficult = section === "difficult";
+  const isReading = section === "reading";
 
   formCardEl?.classList.toggle("hidden", !isWords);
   filterCardEl?.classList.toggle("hidden", !isWords);
@@ -14724,6 +14744,7 @@ function switchAppSection(section) {
   quizSectionEl?.classList.toggle("hidden", !isQuiz);
   pairsSectionEl?.classList.toggle("hidden", !isPairs);
   difficultSectionEl?.classList.toggle("hidden", !isDifficult);
+  readingSectionEl?.classList.toggle("hidden", !isReading);
 
   [
     [navTabWords, isWords],
@@ -14731,6 +14752,7 @@ function switchAppSection(section) {
     [navTabQuiz, isQuiz],
     [navTabPairs, isPairs],
     [navTabDifficult, isDifficult],
+    [navTabReading, isReading],
   ].forEach(([btn, active]) => {
     if (!btn) return;
     btn.classList.toggle("active", active);
@@ -14753,12 +14775,17 @@ function switchAppSection(section) {
     refreshWordPairsUI();
   } else if (isDifficult) {
     renderDifficultSection();
+  } else if (isReading) {
+    refreshEnhancementBookFilters();
+    if (typeof renderReadingSection === "function") {
+      renderReadingSection();
+    }
   }
 }
 
 function refreshEnhancementBookFilters() {
   const books = [...new Set(entries.map((e) => e.bookTitle).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-  [sentBookFilter, quizBookFilter].forEach((sel) => {
+  [sentBookFilter, quizBookFilter, readingBookFilter].forEach((sel) => {
     if (!sel) return;
     const prev = sel.value;
     sel.innerHTML =
@@ -15378,6 +15405,9 @@ function refreshEnhancementViews() {
   if (activeAppSection === "difficult" && typeof renderDifficultSection === "function") {
     renderDifficultSection();
   }
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") {
+    renderReadingSection();
+  }
 }
 
 function initVocabEnhancements() {
@@ -15416,14 +15446,18 @@ function initVocabEnhancements() {
   navTabQuiz?.addEventListener("click", () => switchAppSection("quiz"));
   navTabPairs?.addEventListener("click", () => switchAppSection("pairs"));
   navTabDifficult?.addEventListener("click", () => switchAppSection("difficult"));
+  navTabReading?.addEventListener("click", () => switchAppSection("reading"));
 
   // Focus Hide & Visibility toggles
   focusHideToggle?.addEventListener("change", () => setFocusHideMode(focusHideToggle.checked));
   sentFocusModeToggle?.addEventListener("change", () => setFocusHideMode(sentFocusModeToggle.checked));
+  readingFocusHideToggle?.addEventListener("change", () => setFocusHideMode(readingFocusHideToggle.checked));
   tableToggleDefsBtn?.addEventListener("click", toggleHideDefinitionsPref);
   sentToggleDefsBtn?.addEventListener("click", toggleHideDefinitionsPref);
+  readingToggleDefsBtn?.addEventListener("click", toggleHideDefinitionsPref);
   tableToggleSentsBtn?.addEventListener("click", toggleHideSentencesPref);
   sentToggleSentsBtn?.addEventListener("click", toggleHideSentencesPref);
+  readingToggleSentsBtn?.addEventListener("click", toggleHideSentencesPref);
 
   // Sentences section composer & filters
   sentWordInput?.addEventListener("input", updateSentenceWordComposerHint);
@@ -16168,6 +16202,9 @@ function toggleDifficultState(kind, id, triggerBtnEl) {
   }
   if (activeAppSection === "difficult") {
     renderDifficultSection();
+  }
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") {
+    renderReadingSection();
   }
 
   if (nextDifficult) {
@@ -18945,5 +18982,587 @@ function initGrePairsSection() {
 }
 
 initGlobalLayoutAndPairAppearanceControls();
+
+// =====================================================================
+// READING SECTION (Words + GRE Pairs + Difficult Words, reading essentials)
+// =====================================================================
+let readingSourceFilter = "all";
+let currentReadingPage = 1;
+const READING_PAGE_SIZE = 60;
+const readingRevealedPairIds = new Set();
+const readingLightingPairIds = new Set();
+const readingJustRevealedPairIds = new Set();
+
+function toggleReadingPairReveal(pairId) {
+  if (!focusHideMode || !pairId) return;
+  if (readingRevealedPairIds.has(pairId)) {
+    readingRevealedPairIds.delete(pairId);
+    readingJustRevealedPairIds.delete(pairId);
+    readingLightingPairIds.delete(pairId);
+    renderReadingSection();
+    return;
+  }
+
+  readingLightingPairIds.add(pairId);
+  const cardEl = readingItemsList?.querySelector(`.reading-pair-card[data-pair-id="${pairId}"]`);
+  cardEl?.querySelectorAll(".pair-word-title").forEach((el) => {
+    el.classList.remove("word-reveal-lighting");
+    void el.offsetWidth;
+    el.classList.add("word-reveal-lighting");
+  });
+
+  setTimeout(() => {
+    readingRevealedPairIds.add(pairId);
+    readingJustRevealedPairIds.add(pairId);
+    renderReadingSection();
+    setTimeout(() => {
+      readingLightingPairIds.delete(pairId);
+      readingJustRevealedPairIds.delete(pairId);
+      readingItemsList
+        ?.querySelectorAll(`.reading-pair-card[data-pair-id="${pairId}"] .word-reveal-lighting`)
+        .forEach((el) => el.classList.remove("word-reveal-lighting"));
+    }, 550);
+  }, 200);
+}
+
+function getReadingItems() {
+  const source = readingSourceFilter;
+  const selectedBook = readingBookFilter?.value || "";
+  const query = (readingSearchInput?.value || "").trim().toLowerCase();
+
+  let wordEntries = [];
+  let pairItems = [];
+
+  if (source === "words") {
+    wordEntries = entries.slice().sort(compareEntriesForExport);
+  } else if (source === "pairs") {
+    pairItems = wordPairs
+      .slice()
+      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  } else if (source === "difficult") {
+    const diffWords = entries
+      .filter((e) => Boolean(e.isDifficult))
+      .map((e) => ({ kind: "entry", sortAt: e.difficultAddedAt || e.timestamp || 0, entry: e }));
+    const diffPairs = wordPairs
+      .filter((p) => Boolean(p.isDifficult))
+      .map((p) => ({ kind: "pair", sortAt: p.difficultAddedAt || p.updatedAt || p.createdAt || 0, pair: p }));
+    return [...diffWords, ...diffPairs]
+      .sort((a, b) => b.sortAt - a.sortAt)
+      .filter((item) => matchesReadingFilters(item, selectedBook, query));
+  } else {
+    wordEntries = entries.slice().sort(compareEntriesForExport);
+    pairItems = wordPairs
+      .slice()
+      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  }
+
+  const combined = [
+    ...wordEntries.map((entry) => ({ kind: "entry", entry })),
+    ...pairItems.map((pair) => ({ kind: "pair", pair })),
+  ];
+
+  return combined.filter((item) => matchesReadingFilters(item, selectedBook, query));
+}
+
+function matchesReadingFilters(item, selectedBook, query) {
+  if (item.kind === "entry") {
+    const e = item.entry;
+    if (selectedBook && e.bookTitle !== selectedBook) return false;
+    if (!query) return true;
+    const { definitions } = getFilteredData(e);
+    const hay = [
+      e.word,
+      e.bookTitle,
+      ...definitions.map((d) => d.text),
+      ...(e.sentences || []).map((s) => s.text || ""),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(query);
+  }
+
+  const pair = item.pair;
+  const infoA = findRegisterWordInfo(pair.wordA);
+  const infoB = findRegisterWordInfo(pair.wordB);
+  if (selectedBook) {
+    const matchBookA = infoA?.entry?.bookTitle === selectedBook;
+    const matchBookB = infoB?.entry?.bookTitle === selectedBook;
+    if (!matchBookA && !matchBookB) return false;
+  }
+  if (!query) return true;
+  const hay = [
+    pair.wordA,
+    pair.wordB,
+    pair.pairType,
+    pair.nuanceNote,
+    ...(pair.wordADefinitions || []),
+    ...(pair.wordBDefinitions || []),
+    ...(pair.wordASentences || []),
+    ...(pair.wordBSentences || []),
+    ...(pair.pairSentences || []),
+    ...(infoA?.defs || []),
+    ...(infoB?.defs || []),
+    ...(infoA?.sents || []),
+    ...(infoB?.sents || []),
+  ]
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(query);
+}
+
+function renderReadingEntryCardHtml(e) {
+  const focusActive = focusHideMode;
+  const focusLocked = isEntryFocusLocked(e.id);
+  const isRevealed = focusActive && revealedEntryIds.has(e.id);
+  const isLighting = lightingEntryIds.has(e.id);
+  const justRevealed = justRevealedEntryIds.has(e.id);
+  const showDefs = !focusLocked && !hideDefinitionsPref;
+  const showSents = !focusLocked && !hideSentencesPref;
+
+  const { systemDefinitions, aiDefinitions, manualDefinitions, systemImages, aiImages, manualImages } = getFilteredData(e);
+  const entrySentences = Array.isArray(e.sentences) ? e.sentences : [];
+
+  const phText = [
+    e.phonetics?.us?.text ? `US ${e.phonetics.us.text}` : "",
+    e.phonetics?.uk?.text ? `UK ${e.phonetics.uk.text}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const pageLabel = formatPageLabel(e.pageStart, e.pageEnd);
+  const sourceBadgeText = e.isDifficult && readingSourceFilter === "difficult" ? "🦉 Difficult Word" : "📖 Word";
+
+  const defGroups = [];
+  if (showDefs) {
+    if (systemDefinitions.length) {
+      defGroups.push(
+        `<div class="def-bucket"><span class="bucket-label bucket-system">Dictionary</span><ul class="row-definitions">${systemDefinitions
+          .map((d) => `<li>${sourceLabel(d.source)}${escapeHtml(d.text)}</li>`)
+          .join("")}</ul></div>`
+      );
+    }
+    if (aiDefinitions.length) {
+      defGroups.push(
+        `<div class="def-bucket"><span class="bucket-label bucket-ai">AI Context</span><ul class="row-definitions">${aiDefinitions
+          .map((d) => `<li>${sourceLabel(d.source)}${escapeHtml(d.text)}</li>`)
+          .join("")}</ul></div>`
+      );
+    }
+    if (manualDefinitions.length) {
+      defGroups.push(
+        `<div class="def-bucket"><span class="bucket-label bucket-manual">Manual</span><ul class="row-definitions">${manualDefinitions
+          .map((d) => `<li>${sourceLabel(d.source)}${escapeHtml(d.text)}</li>`)
+          .join("")}</ul></div>`
+      );
+    }
+  }
+
+  const imagesAll = [
+    ...systemImages.map((img) => ({ ...img, bucket: "system" })),
+    ...aiImages.map((img) => ({ ...img, bucket: "ai" })),
+    ...manualImages.map((img) => ({ ...img, bucket: "manual" })),
+  ];
+  const imagesHtml =
+    !focusLocked && imagesAll.length
+      ? `<div class="row-images-gallery reading-images-row ${justRevealed ? "reveal-content-anim" : ""}">${imagesAll
+          .map((img) => {
+            const safeUrl = sanitizeImageUrl(img.url);
+            if (!safeUrl) return "";
+            return `<img class="row-thumb" src="${escapeHtml(safeUrl)}" alt="${escapeHtml(e.word)}" loading="lazy" decoding="async">`;
+          })
+          .join("")}</div>`
+      : "";
+
+  let bodyHtml = "";
+  if (focusLocked) {
+    bodyHtml = `<button type="button" class="focus-masked-box is-clickable-reveal reading-word-reveal-trigger" data-id="${escapeHtml(e.id)}" title="Click word or here to reveal definition &amp; sentences">👁️ Click word to reveal meaning &amp; sentences</button>`;
+  } else {
+    const parts = [];
+    if (hideDefinitionsPref) {
+      parts.push(`<div class="focus-masked-box">👁️ Definitions hidden</div>`);
+    } else if (defGroups.length) {
+      parts.push(`<div class="reading-defs-group ${justRevealed ? "reveal-content-anim" : ""}">${defGroups.join("")}</div>`);
+    } else {
+      parts.push('<span class="no-image">—</span>');
+    }
+
+    if (hideSentencesPref && entrySentences.length > 0) {
+      parts.push(
+        `<div class="focus-masked-box">💬 ${entrySentences.length} sentence${entrySentences.length === 1 ? "" : "s"} hidden</div>`
+      );
+    } else if (showSents && entrySentences.length > 0) {
+      parts.push(
+        `<div class="sent-bucket ${justRevealed ? "reveal-content-anim" : ""}">
+           <span class="bucket-label bucket-sentence">Sentences</span>
+           <ul class="row-sentences">${entrySentences
+             .map((s) => `<li>${sourceLabel(s.source || "manual")}${escapeHtml(s.text)}</li>`)
+             .join("")}</ul>
+         </div>`
+      );
+    }
+
+    if (imagesHtml) parts.push(imagesHtml);
+    bodyHtml = `<div class="reading-content-body">${parts.join("")}</div>`;
+  }
+
+  return `
+    <article class="card reading-card${e.isDifficult ? " reading-card--difficult" : ""}" data-reading-kind="entry" data-id="${escapeHtml(e.id)}">
+      <div class="reading-word-top">
+        <div class="reading-word-identity">
+          <span class="reading-source-pill">${sourceBadgeText}</span>
+          <button type="button" class="reading-word-title-btn reading-word-reveal-trigger${focusActive ? " word-focus-clickable" : ""}${isRevealed ? " word-is-revealed" : ""}${isLighting ? " word-reveal-lighting" : ""}" data-id="${escapeHtml(e.id)}"${focusActive ? ' title="Click word to reveal or hide definition &amp; sentences"' : ""}>
+            <span class="word-text">${escapeHtml(e.word)}</span>${focusActive ? `<span class="word-focus-cue">${isRevealed ? "Shown" : "Reveal"}</span>` : ""}
+          </button>
+          <span class="difficult-meta-pill">${escapeHtml(e.bookTitle)} · ${escapeHtml(pageLabel)}</span>
+        </div>
+        <div class="reading-word-actions">
+          <div class="pair-word-audio" style="margin-left:0;">
+            <button type="button" class="icon-btn reading-entry-speak-btn" data-id="${escapeHtml(e.id)}" data-accent="us" title="American pronunciation">US 🔊</button>
+            <button type="button" class="icon-btn reading-entry-speak-btn" data-id="${escapeHtml(e.id)}" data-accent="uk" title="British pronunciation">UK 🔊</button>
+          </div>
+          ${renderDifficultOwlButtonHtml("entry", e.id, Boolean(e.isDifficult))}
+        </div>
+      </div>
+      ${phText ? `<div class="pair-word-phonetics" style="margin-bottom:0.45rem;">${escapeHtml(phText)}</div>` : ""}
+      ${bodyHtml}
+    </article>
+  `;
+}
+
+function renderReadingPairCardHtml(pair) {
+  const meta = GRE_PAIR_TYPE_META[pair.pairType] || GRE_PAIR_TYPE_META["Direct Synonyms"];
+  const focusActive = focusHideMode;
+  const focusLocked = focusActive && !readingRevealedPairIds.has(pair.id);
+  const justRevealed = readingJustRevealedPairIds.has(pair.id);
+  const isLighting = readingLightingPairIds.has(pair.id);
+
+  const showDefs = !focusLocked && !hideDefinitionsPref;
+  const showSents = !focusLocked && !hideSentencesPref;
+
+  const infoA = findRegisterWordInfo(pair.wordA);
+  const infoB = findRegisterWordInfo(pair.wordB);
+  const defsA = normalizeStringList([...(pair.wordADefinitions || []), ...(infoA?.defs || [])]);
+  const defsB = normalizeStringList([...(pair.wordBDefinitions || []), ...(infoB?.defs || [])]);
+  const sentsA = normalizeStringList([...(pair.wordASentences || []), ...(infoA?.sents || [])]);
+  const sentsB = normalizeStringList([...(pair.wordBSentences || []), ...(infoB?.sents || [])]);
+  const sharedSents = normalizeStringList(pair.pairSentences || []);
+
+  const hasSharedSingleDef =
+    defsA.length > 0 &&
+    defsB.length > 0 &&
+    defsA.length === defsB.length &&
+    defsA.every((d, i) => d.toLowerCase() === defsB[i].toLowerCase());
+
+  const phA = pair.wordAPhonetics || infoA?.entry?.phonetics || null;
+  const phB = pair.wordBPhonetics || infoB?.entry?.phonetics || null;
+  const phTextA = [phA?.us?.text ? `US ${phA.us.text}` : "", phA?.uk?.text ? `UK ${phA.uk.text}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  const phTextB = [phB?.us?.text ? `US ${phB.us.text}` : "", phB?.uk?.text ? `UK ${phB.uk.text}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+
+  const polKeyA = focusLocked ? "hidden" : getPolarityKey(pair.wordATone.polarity);
+  const polKeyB = focusLocked ? "hidden" : getPolarityKey(pair.wordBTone.polarity);
+
+  const boxClassA =
+    polKeyA === "pos"
+      ? "pair-word-box--pos"
+      : polKeyA === "neg"
+      ? "pair-word-box--neg"
+      : polKeyA === "neu"
+      ? "pair-word-box--neu"
+      : "";
+  const boxClassB =
+    polKeyB === "pos"
+      ? "pair-word-box--pos"
+      : polKeyB === "neg"
+      ? "pair-word-box--neg"
+      : polKeyB === "neu"
+      ? "pair-word-box--neu"
+      : "";
+
+  const sourceBadgeText = pair.isDifficult && readingSourceFilter === "difficult" ? "🦉 Difficult Pair" : "⚖️ GRE Pair";
+  const typePillHtml = focusLocked
+    ? `<span class="pair-type-pill">👁️ Relationship hidden</span>`
+    : `<span class="pair-type-pill ${justRevealed ? "reveal-content-anim" : ""}">${escapeHtml(pair.pairType)}</span>`;
+
+  const badgesAHtml = focusLocked
+    ? ""
+    : `<div class="pair-badges-row ${justRevealed ? "reveal-content-anim" : ""}">${renderToneBadgesHtml(pair.wordATone)}</div>`;
+  const badgesBHtml = focusLocked
+    ? ""
+    : `<div class="pair-badges-row ${justRevealed ? "reveal-content-anim" : ""}">${renderToneBadgesHtml(pair.wordBTone)}</div>`;
+
+  const defAHtml =
+    !focusLocked && showDefs && !hasSharedSingleDef && defsA.length
+      ? `<ul class="pair-word-defs-list ${justRevealed ? "reveal-content-anim" : ""}">${defsA
+          .map((d) => `<li>${escapeHtml(d)}</li>`)
+          .join("")}</ul>`
+      : "";
+  const defBHtml =
+    !focusLocked && showDefs && !hasSharedSingleDef && defsB.length
+      ? `<ul class="pair-word-defs-list ${justRevealed ? "reveal-content-anim" : ""}">${defsB
+          .map((d) => `<li>${escapeHtml(d)}</li>`)
+          .join("")}</ul>`
+      : "";
+
+  const hiddenDefsNoticeA = !focusLocked && hideDefinitionsPref && defsA.length ? `<div class="focus-masked-box" style="margin-top:0.4rem;">👁️ Definitions hidden</div>` : "";
+  const hiddenDefsNoticeB = !focusLocked && hideDefinitionsPref && defsB.length ? `<div class="focus-masked-box" style="margin-top:0.4rem;">👁️ Definitions hidden</div>` : "";
+
+  let sharedDefHtml = "";
+  if (!focusLocked && hasSharedSingleDef) {
+    if (hideDefinitionsPref) {
+      sharedDefHtml = `<div class="focus-masked-box">👁️ Shared definition hidden</div>`;
+    } else {
+      const cA = getPolarityBorderVars(pair.wordATone.polarity);
+      const cB = getPolarityBorderVars(pair.wordBTone.polarity);
+      const sharedDefBody =
+        defsA.length === 1
+          ? `<p class="pair-shared-def-text">${escapeHtml(defsA[0])}</p>`
+          : `<ul class="pair-shared-def-list">${defsA.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul>`;
+      sharedDefHtml = `
+        <div class="pair-shared-def-box ${justRevealed ? "reveal-content-anim" : ""}" data-pol-a="${escapeHtml(pair.wordATone.polarity)}" data-pol-b="${escapeHtml(pair.wordBTone.polarity)}" style="--pair-color-a:${cA.color};--pair-color-b:${cB.color};--pair-tint-a:${cA.tint};--pair-tint-b:${cB.tint};">
+          <div class="pair-shared-def-header">
+            <span class="pair-shared-def-label">Shared Definition</span>
+          </div>
+          ${sharedDefBody}
+        </div>`;
+    }
+  }
+
+  const sentAHtml =
+    !focusLocked && sentsA.length
+      ? hideSentencesPref
+        ? `<div class="focus-masked-box" style="margin-top:0.4rem;">💬 ${sentsA.length} sentence${sentsA.length === 1 ? "" : "s"} hidden</div>`
+        : `<div class="pair-word-sents-wrap ${justRevealed ? "reveal-content-anim" : ""}">
+             <div class="pair-word-sublabel">Sentences</div>
+             <ul class="pair-word-sents-list">${sentsA.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>
+           </div>`
+      : "";
+  const sentBHtml =
+    !focusLocked && sentsB.length
+      ? hideSentencesPref
+        ? `<div class="focus-masked-box" style="margin-top:0.4rem;">💬 ${sentsB.length} sentence${sentsB.length === 1 ? "" : "s"} hidden</div>`
+        : `<div class="pair-word-sents-wrap ${justRevealed ? "reveal-content-anim" : ""}">
+             <div class="pair-word-sublabel">Sentences</div>
+             <ul class="pair-word-sents-list">${sentsB.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>
+           </div>`
+      : "";
+
+  const sharedSentsHtml =
+    !focusLocked && sharedSents.length
+      ? hideSentencesPref
+        ? `<div class="focus-masked-box">💬 ${sharedSents.length} pair sentence${sharedSents.length === 1 ? "" : "s"} hidden</div>`
+        : `<div class="pair-shared-sents-box ${justRevealed ? "reveal-content-anim" : ""}">
+             <strong>Pair Sentences:</strong>
+             <ul>${sharedSents.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>
+           </div>`
+      : "";
+
+  const pairVisualHtml =
+    !focusLocked && pair.imageUrl
+      ? `<div class="pair-card-visual ${justRevealed ? "reveal-content-anim" : ""}">
+           <img class="pair-card-visual-img row-thumb" src="${escapeHtml(sanitizeImageUrl(pair.imageUrl))}" alt="${escapeHtml(pair.wordA)} &amp; ${escapeHtml(pair.wordB)} visual" loading="lazy" decoding="async">
+           ${pair.imagePrompt ? `<p class="pair-card-visual-caption">${escapeHtml(pair.imagePrompt)}</p>` : ""}
+         </div>`
+      : "";
+
+  const nuanceOrVeilHtml = focusLocked
+    ? `<button type="button" class="focus-masked-box is-clickable-reveal reading-pair-reveal-trigger" data-pair-id="${escapeHtml(pair.id)}">👁️ Click pair or here to reveal definitions, sentences, tones &amp; nuance</button>`
+    : `${sharedDefHtml}${sharedSentsHtml}${
+        pair.nuanceNote
+          ? `<div class="pair-nuance-box ${justRevealed ? "reveal-content-anim" : ""}"><strong>Nuance / Trap:</strong> ${escapeHtml(pair.nuanceNote)}</div>`
+          : ""
+      }${pairVisualHtml}`;
+
+  const titleBtnClass = `reading-pair-title-btn reading-pair-reveal-trigger${focusActive ? " word-focus-clickable" : ""}`;
+
+  return `
+    <article class="card pair-card reading-card reading-pair-card${pair.isDifficult ? " reading-card--difficult" : ""}${focusLocked ? " pair-card--study-hidden" : ""}" data-reading-kind="pair" data-pair-id="${escapeHtml(pair.id)}">
+      <div class="pair-card-header">
+        <div class="pair-card-badges-left">
+          <span class="reading-source-pill">${sourceBadgeText}</span>
+          ${typePillHtml}
+          ${focusActive && !focusLocked ? `<button type="button" class="sentence-card-meta reading-pair-reveal-trigger" data-pair-id="${escapeHtml(pair.id)}" style="background:none;border:none;cursor:pointer;padding:0;">Shown (click to hide)</button>` : ""}
+        </div>
+        <div class="pair-card-actions">
+          ${renderDifficultOwlButtonHtml("pair", pair.id, Boolean(pair.isDifficult))}
+        </div>
+      </div>
+
+      <div class="pair-comparison-grid">
+        <div class="pair-word-box ${boxClassA}">
+          <div class="pair-word-head">
+            <button type="button" class="${titleBtnClass}" data-pair-id="${escapeHtml(pair.id)}"${focusActive ? ' title="Click to reveal or hide pair details"' : ""}>
+              <h3 class="pair-word-title${isLighting ? " word-reveal-lighting" : ""}">${escapeHtml(pair.wordA)}</h3>
+            </button>
+            <div class="pair-word-audio">
+              <button type="button" class="icon-btn pair-speak-btn" data-pair-id="${escapeHtml(pair.id)}" data-side="a" data-accent="us" title="American pronunciation">US 🔊</button>
+              <button type="button" class="icon-btn pair-speak-btn" data-pair-id="${escapeHtml(pair.id)}" data-side="a" data-accent="uk" title="British pronunciation">UK 🔊</button>
+            </div>
+          </div>
+          ${phTextA ? `<div class="pair-word-phonetics">${escapeHtml(phTextA)}</div>` : ""}
+          ${badgesAHtml}
+          ${defAHtml}
+          ${hasSharedSingleDef ? "" : hiddenDefsNoticeA}
+          ${sentAHtml}
+        </div>
+
+        <div class="pair-connector-symbol" aria-label="${escapeHtml(pair.pairType)}">${focusLocked ? "?" : meta.symbol}</div>
+
+        <div class="pair-word-box ${boxClassB}">
+          <div class="pair-word-head">
+            <button type="button" class="${titleBtnClass}" data-pair-id="${escapeHtml(pair.id)}"${focusActive ? ' title="Click to reveal or hide pair details"' : ""}>
+              <h3 class="pair-word-title${isLighting ? " word-reveal-lighting" : ""}">${escapeHtml(pair.wordB)}</h3>
+            </button>
+            <div class="pair-word-audio">
+              <button type="button" class="icon-btn pair-speak-btn" data-pair-id="${escapeHtml(pair.id)}" data-side="b" data-accent="us" title="American pronunciation">US 🔊</button>
+              <button type="button" class="icon-btn pair-speak-btn" data-pair-id="${escapeHtml(pair.id)}" data-side="b" data-accent="uk" title="British pronunciation">UK 🔊</button>
+            </div>
+          </div>
+          ${phTextB ? `<div class="pair-word-phonetics">${escapeHtml(phTextB)}</div>` : ""}
+          ${badgesBHtml}
+          ${defBHtml}
+          ${hasSharedSingleDef ? "" : hiddenDefsNoticeB}
+          ${sentBHtml}
+        </div>
+      </div>
+
+      ${nuanceOrVeilHtml}
+    </article>
+  `;
+}
+
+function renderReadingPager(current, total) {
+  if (!readingPager) return;
+  if (total <= 1) {
+    readingPager.innerHTML = "";
+    readingPager.classList.add("hidden");
+    return;
+  }
+  readingPager.classList.remove("hidden");
+  readingPager.innerHTML = `
+    <button type="button" class="btn btn-secondary btn-small" id="reading-pager-prev" ${current <= 1 ? "disabled" : ""}>‹ Prev</button>
+    <span class="table-pager-status">Page ${current} of ${total} (${READING_PAGE_SIZE} items/page)</span>
+    <button type="button" class="btn btn-secondary btn-small" id="reading-pager-next" ${current >= total ? "disabled" : ""}>Next ›</button>
+  `;
+}
+
+function renderReadingSection() {
+  if (!readingItemsList) return;
+
+  const items = getReadingItems();
+  if (readingSummaryBadge) {
+    readingSummaryBadge.textContent = `${items.length} ${items.length === 1 ? "item" : "items"}`;
+  }
+
+  if (items.length === 0) {
+    renderReadingPager(0, 0);
+    const emptyMsg =
+      readingSourceFilter === "difficult"
+        ? "No difficult words or pairs match your current filters. Click any 🦉 Difficult button to add items here."
+        : readingSourceFilter === "pairs"
+        ? "No GRE word pairs match your current filters."
+        : "No words or pairs match your current filters.";
+    readingItemsList.innerHTML = `<div class="card"><p class="empty-state">${emptyMsg}</p></div>`;
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(items.length / READING_PAGE_SIZE));
+  currentReadingPage = Math.min(Math.max(1, currentReadingPage), totalPages);
+  const startIdx = (currentReadingPage - 1) * READING_PAGE_SIZE;
+  const pageSlice = items.slice(startIdx, startIdx + READING_PAGE_SIZE);
+
+  readingItemsList.innerHTML = pageSlice
+    .map((item) => (item.kind === "entry" ? renderReadingEntryCardHtml(item.entry) : renderReadingPairCardHtml(item.pair)))
+    .join("");
+
+  renderReadingPager(currentReadingPage, totalPages);
+}
+
+function initReadingSection() {
+  document.getElementById("reading-source-chips")?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".pair-filter-chip");
+    if (!chip) return;
+    readingSourceFilter = chip.dataset.readingSource || "all";
+    document.querySelectorAll("#reading-source-chips .pair-filter-chip").forEach((c) => {
+      c.classList.toggle("active", (c.dataset.readingSource || "all") === readingSourceFilter);
+    });
+    currentReadingPage = 1;
+    renderReadingSection();
+  });
+
+  readingBookFilter?.addEventListener("change", () => {
+    currentReadingPage = 1;
+    renderReadingSection();
+  });
+
+  readingSearchInput?.addEventListener(
+    "input",
+    debounce(() => {
+      currentReadingPage = 1;
+      renderReadingSection();
+    }, 150)
+  );
+
+  readingPager?.addEventListener("click", (e) => {
+    if (e.target.closest("#reading-pager-prev")) {
+      currentReadingPage -= 1;
+      renderReadingSection();
+      readingSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else if (e.target.closest("#reading-pager-next")) {
+      currentReadingPage += 1;
+      renderReadingSection();
+      readingSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
+
+  readingItemsList?.addEventListener("click", (e) => {
+    const owlBtn = e.target.closest(".difficult-owl-btn");
+    if (owlBtn) {
+      e.stopPropagation();
+      toggleDifficultState(owlBtn.dataset.difficultKind || "entry", owlBtn.dataset.id, owlBtn);
+      return;
+    }
+
+    const speakEntryBtn = e.target.closest(".reading-entry-speak-btn");
+    if (speakEntryBtn) {
+      const entry = entries.find((en) => en.id === speakEntryBtn.dataset.id);
+      if (entry) playPronunciation(entry, speakEntryBtn.dataset.accent);
+      return;
+    }
+
+    const speakPairBtn = e.target.closest(".pair-speak-btn");
+    if (speakPairBtn) {
+      const pair = wordPairs.find((p) => p.id === speakPairBtn.dataset.pairId);
+      if (pair) playPairCardPronunciation(pair, speakPairBtn.dataset.side, speakPairBtn.dataset.accent);
+      return;
+    }
+
+    const thumb = e.target.closest(".row-thumb");
+    if (thumb) {
+      window.open(thumb.src, "_blank", "noopener,noreferrer");
+      return;
+    }
+
+    const wordRevealTrigger = e.target.closest(".reading-word-reveal-trigger");
+    if (wordRevealTrigger && wordRevealTrigger.dataset.id) {
+      const titleBtn = readingItemsList.querySelector(
+        `.reading-word-title-btn[data-id="${wordRevealTrigger.dataset.id}"]`
+      );
+      toggleWordFocusReveal(wordRevealTrigger.dataset.id, titleBtn, renderReadingSection);
+      return;
+    }
+
+    const pairRevealTrigger = e.target.closest(".reading-pair-reveal-trigger");
+    if (pairRevealTrigger && pairRevealTrigger.dataset.pairId) {
+      toggleReadingPairReveal(pairRevealTrigger.dataset.pairId);
+    }
+  });
+}
+
+initReadingSection();
+
 
 
