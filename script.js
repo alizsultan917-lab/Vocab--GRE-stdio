@@ -2733,6 +2733,13 @@ function updateCloudStatusUI() {
   if (!usingCloudStorage) exportDriveCheckbox.checked = false;
   importDriveBtn.classList.toggle("hidden", !usingCloudStorage);
 
+  const difficultDriveWrap = document.getElementById("difficult-export-drive-check-wrap");
+  const difficultDriveCb = document.getElementById("difficult-export-drive-checkbox");
+  const difficultImportDriveBtn = document.getElementById("difficult-import-drive-btn");
+  difficultDriveWrap?.classList.toggle("hidden", !usingCloudStorage);
+  if (!usingCloudStorage && difficultDriveCb) difficultDriveCb.checked = false;
+  difficultImportDriveBtn?.classList.toggle("hidden", !usingCloudStorage);
+
   // Sync direction is a standing preference the person can set up front
   // (before ever connecting Drive), so this row always stays visible —
   // it just won't take effect on anything until Drive is connected.
@@ -10632,7 +10639,7 @@ importBtn.addEventListener("click", () => importFileInput.click());
 // it doesn't recognize; returns the count of newly-added entries
 // otherwise. Doesn't touch importFileInput — callers that use it reset
 // it themselves.
-function mergeImportedJson(parsed) {
+function mergeImportedJson(parsed, { markAsDifficult = false } = {}) {
   // Current export shape is a nested books → pages → words tree;
   // flatten it back into one raw-entry-per-word list. Older flat
   // exports (an `entries` array) are still accepted for compatibility.
@@ -10670,8 +10677,9 @@ function mergeImportedJson(parsed) {
     throw new Error("no-entries");
   }
 
-  const existingKeys = new Set(entries.map((e) => `${e.word}|${e.bookTitle}|${e.pageStart}-${e.pageEnd}`));
+  const existingByKey = new Map(entries.map((e) => [`${e.word}|${e.bookTitle}|${e.pageStart}-${e.pageEnd}`, e]));
   let added = 0;
+  let markedDifficult = 0;
 
   incoming.forEach((raw) => {
     // Accept both the current range shape and legacy single-page exports.
@@ -10680,8 +10688,15 @@ function mergeImportedJson(parsed) {
     if (typeof pageStart !== "number" || (typeof pageEnd !== "number" && pageEnd !== null)) return;
 
     const key = `${raw.word}|${raw.bookTitle}|${pageStart}-${pageEnd}`;
-    if (existingKeys.has(key)) return; // skip duplicates
-    existingKeys.add(key);
+    const existing = existingByKey.get(key);
+    if (existing) {
+      if (markAsDifficult && !existing.isDifficult) {
+        existing.isDifficult = true;
+        existing.difficultAddedAt = typeof raw.difficultAddedAt === "number" ? raw.difficultAddedAt : Date.now();
+        markedDifficult++;
+      }
+      return; // skip duplicates
+    }
 
     const importedDefinitions = (raw.definitions || []).map((d) => ({
       id: generateId(),
@@ -10704,7 +10719,14 @@ function mergeImportedJson(parsed) {
       })
       .filter(Boolean);
 
-    entries.push({
+    const isDiff = markAsDifficult ? true : Boolean(raw.isDifficult);
+    const diffAt = isDiff
+      ? typeof raw.difficultAddedAt === "number"
+        ? raw.difficultAddedAt
+        : Date.now()
+      : null;
+
+    const newEntry = {
       id: generateId(),
       word: raw.word,
       bookTitle: raw.bookTitle,
@@ -10725,21 +10747,28 @@ function mergeImportedJson(parsed) {
       reviewCount: Number(raw.reviewCount) || 0,
       missCount: Number(raw.missCount) || 0,
       lastReviewedAt: raw.lastReviewedAt || null,
-      isDifficult: Boolean(raw.isDifficult),
-      difficultAddedAt: typeof raw.difficultAddedAt === "number" ? raw.difficultAddedAt : null,
+      isDifficult: isDiff,
+      difficultAddedAt: diffAt,
       phonetics: raw.phonetics || { us: null, uk: null },
-    });
+    };
+    existingByKey.set(key, newEntry);
+    entries.push(newEntry);
     added++;
   });
 
-  const pairsAdded = typeof mergeImportedWordPairs === "function" ? mergeImportedWordPairs(incomingPairs) : 0;
+  const pairResult =
+    typeof mergeImportedWordPairs === "function"
+      ? mergeImportedWordPairs(incomingPairs, { markAsDifficult, detailed: true })
+      : { added: 0, markedDifficult: 0 };
+  const pairsAdded = typeof pairResult === "number" ? pairResult : pairResult.added;
+  const pairsMarkedDifficult = typeof pairResult === "number" ? 0 : pairResult.markedDifficult;
 
   saveEntries();
   refreshBookFilterOptions();
   refreshBookDatalist();
   renderTable();
   refreshEnhancementViews?.();
-  return { entriesAdded: added, pairsAdded };
+  return { entriesAdded: added, pairsAdded, entriesMarkedDifficult: markedDifficult, pairsMarkedDifficult };
 }
 
 importFileInput.addEventListener("change", () => {
@@ -10823,17 +10852,34 @@ function fmtDriveFileDate(iso) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleString();
 }
 
-function openDriveImportModal() {
+let driveImportTargetDifficult = false;
+
+function formatDifficultImportAlert({ entriesAdded, pairsAdded, entriesMarkedDifficult, pairsMarkedDifficult }, fileLabel) {
+  const parts = [];
+  if (entriesAdded > 0) parts.push(`${entriesAdded} new ${entriesAdded === 1 ? "entry" : "entries"}`);
+  if (entriesMarkedDifficult > 0) parts.push(`flagged ${entriesMarkedDifficult} existing ${entriesMarkedDifficult === 1 ? "entry" : "entries"} as difficult`);
+  if (pairsAdded > 0) parts.push(`${pairsAdded} new word ${pairsAdded === 1 ? "pair" : "pairs"}`);
+  if (pairsMarkedDifficult > 0) parts.push(`flagged ${pairsMarkedDifficult} existing word ${pairsMarkedDifficult === 1 ? "pair" : "pairs"} as difficult`);
+  const sourceSuffix = fileLabel ? ` from "${fileLabel}"` : "";
+  if (parts.length === 0) {
+    return `Everything in this file${sourceSuffix} is already in your Difficult list (duplicates were skipped).`;
+  }
+  return `Imported ${parts.join(", ")}${sourceSuffix} (duplicates were skipped).`;
+}
+
+function openDriveImportModal(options = {}) {
   if (!usingCloudStorage) {
     alert("Connect Google Drive first, then you can import a JSON file from it.");
     return;
   }
+  driveImportTargetDifficult = Boolean(options && options.markAsDifficult);
   driveImportModal.classList.remove("hidden");
   refreshDriveImportList();
 }
 
 function closeDriveImportModal() {
   driveImportModal.classList.add("hidden");
+  driveImportTargetDifficult = false;
 }
 
 async function refreshDriveImportList() {
@@ -10880,10 +10926,16 @@ async function importDriveFile(file) {
     const text = await readDriveFileText(file.id);
     const parsed = text.trim() ? JSON.parse(text) : null;
     if (!parsed) throw new Error("no-entries");
-    const { entriesAdded, pairsAdded } = mergeImportedJson(parsed);
+    const markAsDifficult = driveImportTargetDifficult;
+    const result = mergeImportedJson(parsed, { markAsDifficult });
     closeDriveImportModal();
-    const pairNote = pairsAdded > 0 ? ` and ${pairsAdded} new word ${pairsAdded === 1 ? "pair" : "pairs"}` : "";
-    alert(`Imported ${entriesAdded} new ${entriesAdded === 1 ? "entry" : "entries"}${pairNote} from "${file.name}" (duplicates were skipped).`);
+    if (markAsDifficult) {
+      alert(formatDifficultImportAlert(result, file.name));
+    } else {
+      const { entriesAdded, pairsAdded } = result;
+      const pairNote = pairsAdded > 0 ? ` and ${pairsAdded} new word ${pairsAdded === 1 ? "pair" : "pairs"}` : "";
+      alert(`Imported ${entriesAdded} new ${entriesAdded === 1 ? "entry" : "entries"}${pairNote} from "${file.name}" (duplicates were skipped).`);
+    }
   } catch (err) {
     if (err.message === "no-entries") {
       alert(`"${file.name}" doesn't contain any recognizable entries.`);
@@ -10894,7 +10946,7 @@ async function importDriveFile(file) {
   }
 }
 
-importDriveBtn.addEventListener("click", openDriveImportModal);
+importDriveBtn.addEventListener("click", () => openDriveImportModal({ markAsDifficult: false }));
 driveImportCancelBtn.addEventListener("click", closeDriveImportModal);
 driveImportRefreshBtn.addEventListener("click", refreshDriveImportList);
 driveImportModal.addEventListener("click", (e) => {
@@ -16132,16 +16184,7 @@ function toggleDifficultState(kind, id, triggerBtnEl) {
   }
 }
 
-function renderDifficultSection() {
-  updateDifficultNavBadge();
-  const listEl = document.getElementById("difficult-items-list");
-  if (!listEl) return;
-
-  if (!getDifficultWordsMode()) {
-    listEl.innerHTML = "";
-    return;
-  }
-
+function getFilteredDifficultItems() {
   const query = (document.getElementById("difficult-search-input")?.value || "").trim().toLowerCase();
   const filterKind = difficultFilterKind;
 
@@ -16192,6 +16235,470 @@ function renderDifficultSection() {
       return hay.includes(query);
     })
     .sort((a, b) => b.sortAt - a.sortAt);
+
+  return { combined, query, filterKind };
+}
+
+function buildDifficultExportPayload() {
+  const { combined, query, filterKind } = getFilteredDifficultItems();
+  const rawEntries = combined.filter((item) => item.kind === "entry").map((item) => item.entry);
+  const rawPairs = combined.filter((item) => item.kind === "pair").map((item) => item.pair);
+
+  const flatEntries = rawEntries.map((e) => {
+    const { definitions, images } = getFilteredData(e);
+    return {
+      word: e.word,
+      bookTitle: e.bookTitle,
+      pageStart: e.pageStart,
+      pageEnd: e.pageEnd,
+      pageLabel: formatPageLabel(e.pageStart, e.pageEnd),
+      seq: e.seq,
+      definitions: definitions.map((d) => ({ text: d.text, source: d.source })),
+      sentences: (e.sentences || []).map((s) => ({
+        text: s.text,
+        source: s.source || "manual",
+        createdAt: s.createdAt || null,
+      })),
+      remembered: Boolean(e.remembered),
+      reviewCount: Number(e.reviewCount) || 0,
+      missCount: Number(e.missCount) || 0,
+      lastReviewedAt: e.lastReviewedAt || null,
+      isDifficult: true,
+      difficultAddedAt: e.difficultAddedAt || null,
+      phonetics: e.phonetics,
+      images: images.map((img) => img.url),
+    };
+  });
+
+  const serializedPairs = rawPairs.map((p) => {
+    const norm = normalizeWordPair(p);
+    norm.isDifficult = true;
+    return norm;
+  });
+
+  const baseScope =
+    filterKind === "words"
+      ? "Difficult Single Words"
+      : filterKind === "pairs"
+      ? "Difficult Word Pairs"
+      : "Difficult Words & Pairs";
+  const scope = query ? `${baseScope} (${query})` : baseScope;
+
+  return {
+    exportedAt: new Date().toISOString(),
+    scope,
+    filterKind,
+    query,
+    entries: flatEntries,
+    books: buildBooksTree(flatEntries),
+    wordPairs: serializedPairs,
+  };
+}
+
+async function deliverDifficultExport(blob, filename, mimeType) {
+  const localCb = document.getElementById("difficult-export-local-checkbox");
+  const driveCb = document.getElementById("difficult-export-drive-checkbox");
+  const wantLocal = (localCb ? localCb.checked : true) || !usingCloudStorage;
+  const wantCloud = Boolean(driveCb && driveCb.checked) && usingCloudStorage;
+
+  if (wantLocal) downloadBlob(blob, filename);
+
+  if (wantCloud) {
+    try {
+      await uploadExportToDrive(blob, filename, mimeType);
+    } catch (err) {
+      console.error("Difficult export upload to Drive failed:", err);
+      alert("Downloaded locally, but couldn't also save a copy to Google Drive.");
+    }
+  }
+}
+
+function pdfFormatPairTone(tone) {
+  if (!tone) return "";
+  const parts = [tone.polarity || "Neutral (0)"];
+  if (tone.intensity && tone.intensity !== "N/A") parts.push(tone.intensity);
+  if (tone.formality && tone.formality !== "N/A") parts.push(tone.formality);
+  if (tone.target && tone.target !== "N/A") parts.push(tone.target);
+  return parts.join(" · ");
+}
+
+function pdfPairConnector(pairType) {
+  if (pairType === "Degree / Intensity" || pairType === "Cause & Effect") return "->";
+  return "<->";
+}
+
+async function buildDifficultPdfBlob(payload) {
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: "pt", format: "a4" });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 40;
+  const maxWidth = pageWidth - margin * 2;
+  let y = margin;
+
+  function ensureSpace(neededHeight) {
+    if (y + neededHeight > pageHeight - margin) {
+      doc.addPage();
+      y = margin;
+    }
+  }
+
+  const supportsOutline = !!(doc.outline && typeof doc.outline.add === "function");
+  function currentPdfPageNumber() {
+    return doc.internal.getCurrentPageInfo().pageNumber;
+  }
+
+  const wordCount = payload.entries.length;
+  const pairCount = payload.wordPairs.length;
+  const countParts = [];
+  if (wordCount > 0) countParts.push(`${wordCount} ${wordCount === 1 ? "single word" : "single words"}`);
+  if (pairCount > 0) countParts.push(`${pairCount} ${pairCount === 1 ? "word pair" : "word pairs"}`);
+
+  // ---- Title block ----
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(19);
+  doc.setTextColor(...PDF_COLOR.blueDeep);
+  ensureSpace(34);
+  doc.text("Difficult Words & Pairs", margin, y);
+  y += 18;
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(10);
+  doc.setTextColor(...PDF_COLOR.inkSoft);
+  doc.text(
+    `${payload.scope}${countParts.length ? `  ·  ${countParts.join(", ")}` : ""}  ·  Exported ${new Date(payload.exportedAt).toLocaleString()}`,
+    margin,
+    y
+  );
+  y += 10;
+  doc.setDrawColor(...PDF_COLOR.blue);
+  doc.setLineWidth(1.6);
+  doc.line(margin, y, pageWidth - margin, y);
+  doc.setTextColor(...PDF_COLOR.ink);
+  y += 22;
+
+  // ---- Section 1: Single Words ----
+  if (payload.entries.length > 0) {
+    ensureSpace(28);
+    const wordsSectionNode = supportsOutline
+      ? doc.outline.add(null, `Single Words (${payload.entries.length})`, { pageNumber: currentPdfPageNumber() })
+      : null;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.setTextColor(...PDF_COLOR.blue);
+    doc.text(`Single Words (${payload.entries.length})`, margin, y);
+    y += 6;
+    doc.setDrawColor(...PDF_COLOR.blueRule);
+    doc.setLineWidth(1);
+    doc.line(margin, y, pageWidth - margin, y);
+    doc.setTextColor(...PDF_COLOR.ink);
+    y += 18;
+
+    for (const entry of payload.entries) {
+      ensureSpace(24);
+      if (supportsOutline) {
+        doc.outline.add(wordsSectionNode, entry.word, { pageNumber: currentPdfPageNumber() });
+      }
+
+      doc.setFillColor(...PDF_COLOR.blueBand);
+      doc.rect(margin, y - 12, maxWidth, 20, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      doc.setTextColor(...PDF_COLOR.blueDeep);
+      doc.text(entry.word, margin + 8, y + 1);
+
+      const metaLabel = `${entry.bookTitle} · ${entry.pageLabel}`;
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.setTextColor(...PDF_COLOR.inkSoft);
+      const metaWidth = doc.getTextWidth(metaLabel);
+      doc.text(metaLabel, Math.max(margin + 120, pageWidth - margin - 8 - metaWidth), y + 1);
+      doc.setTextColor(...PDF_COLOR.ink);
+      y += 20;
+
+      const phon = [];
+      if (entry.phonetics?.us?.text) phon.push(`US ${entry.phonetics.us.text}`);
+      if (entry.phonetics?.uk?.text) phon.push(`UK ${entry.phonetics.uk.text}`);
+      if (phon.length) {
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(9);
+        doc.setTextColor(...PDF_COLOR.inkSoft);
+        ensureSpace(12);
+        doc.text(phon.join("   ·   "), margin + 10, y);
+        doc.setTextColor(...PDF_COLOR.ink);
+        y += 13;
+      }
+
+      doc.setFontSize(10);
+      entry.definitions.forEach((d) => {
+        const color = pdfDefinitionColor(d.source);
+        const label = `[${pdfDefinitionLabel(d.source)}] `;
+        doc.setFont("helvetica", "bold");
+        const labelWidth = doc.getTextWidth(`• ${label}`);
+        const lines = doc.splitTextToSize(d.text, maxWidth - 10 - labelWidth);
+        ensureSpace(lines.length * 12);
+        doc.setTextColor(...color);
+        doc.text(`• ${label}`, margin + 10, y);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(...PDF_COLOR.ink);
+        doc.text(lines, margin + 10 + labelWidth, y);
+        y += lines.length * 12;
+      });
+
+      if (entry.sentences && entry.sentences.length) {
+        entry.sentences.forEach((s) => {
+          const text = typeof s === "string" ? s : s.text;
+          if (!text) return;
+          const sentLabel = "[Sentence] ";
+          doc.setFont("helvetica", "bold");
+          const labelWidth = doc.getTextWidth(`• ${sentLabel}`);
+          const lines = doc.splitTextToSize(text, maxWidth - 10 - labelWidth);
+          ensureSpace(lines.length * 12);
+          doc.setTextColor(...PDF_COLOR.blue);
+          doc.text(`• ${sentLabel}`, margin + 10, y);
+          doc.setFont("helvetica", "italic");
+          doc.setTextColor(...PDF_COLOR.ink);
+          doc.text(lines, margin + 10 + labelWidth, y);
+          y += lines.length * 12;
+        });
+      }
+
+      if (entry.images && entry.images.length) {
+        const maxImgW = 230;
+        const maxImgH = 270;
+        const gap = 18;
+        let x = margin + 10;
+        let rowMaxHeight = 0;
+        ensureSpace(maxImgH + gap);
+
+        for (const imgUrl of entry.images) {
+          let dataUrl = null;
+          let format = "JPEG";
+          let renderedW = 150;
+          let renderedH = 150;
+
+          try {
+            dataUrl = await imageUrlToDataUrl(imgUrl);
+            format = dataUrl.includes("image/png") ? "PNG" : "JPEG";
+            const { w, h } = await getImageNaturalSize(dataUrl);
+            const scale = Math.min(maxImgW / w, maxImgH / h, 1.6);
+            renderedW = w * scale;
+            renderedH = h * scale;
+          } catch (err) {
+            dataUrl = null;
+          }
+
+          if (x + renderedW > pageWidth - margin && x > margin + 10) {
+            x = margin + 10;
+            y += rowMaxHeight + gap;
+            rowMaxHeight = 0;
+            ensureSpace(maxImgH + gap);
+          }
+
+          if (dataUrl) {
+            doc.setFillColor(224, 232, 242);
+            doc.roundedRect(x - 3, y - 1, renderedW + 6, renderedH + 8, 7, 7, "F");
+            doc.addImage(dataUrl, format, x, y, renderedW, renderedH, undefined, "FAST");
+            doc.setDrawColor(...PDF_COLOR.blueRule);
+            doc.setLineWidth(0.9);
+            doc.roundedRect(x, y, renderedW, renderedH, 5, 5, "S");
+          } else {
+            doc.setFillColor(...PDF_COLOR.blueBand);
+            doc.roundedRect(x, y, renderedW, renderedH, 5, 5, "F");
+            doc.setFontSize(7);
+            doc.setTextColor(...PDF_COLOR.inkSoft);
+            const lines = doc.splitTextToSize(imgUrl, renderedW - 10);
+            doc.text(lines, x + 5, y + 14);
+            doc.setTextColor(...PDF_COLOR.ink);
+          }
+
+          rowMaxHeight = Math.max(rowMaxHeight, renderedH);
+          x += renderedW + gap;
+        }
+        y += rowMaxHeight + gap + 6;
+      }
+
+      y += 10;
+    }
+    y += 8;
+  }
+
+  // ---- Section 2: Word Pairs ----
+  if (payload.wordPairs.length > 0) {
+    ensureSpace(28);
+    const pairsSectionNode = supportsOutline
+      ? doc.outline.add(null, `Word Pairs (${payload.wordPairs.length})`, { pageNumber: currentPdfPageNumber() })
+      : null;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.setTextColor(...PDF_COLOR.blue);
+    doc.text(`Word Pairs (${payload.wordPairs.length})`, margin, y);
+    y += 6;
+    doc.setDrawColor(...PDF_COLOR.blueRule);
+    doc.setLineWidth(1);
+    doc.line(margin, y, pageWidth - margin, y);
+    doc.setTextColor(...PDF_COLOR.ink);
+    y += 18;
+
+    for (const pair of payload.wordPairs) {
+      ensureSpace(28);
+      const connector = pdfPairConnector(pair.pairType);
+      const pairHeaderTitle = `${pair.wordA} ${connector} ${pair.wordB}`;
+      if (supportsOutline) {
+        doc.outline.add(pairsSectionNode, pairHeaderTitle, { pageNumber: currentPdfPageNumber() });
+      }
+
+      doc.setFillColor(...PDF_COLOR.blueBand);
+      doc.rect(margin, y - 12, maxWidth, 20, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      doc.setTextColor(...PDF_COLOR.blueDeep);
+      doc.text(pairHeaderTitle, margin + 8, y + 1);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.setTextColor(...PDF_COLOR.purple);
+      const typeLabel = `[${pair.pairType}]`;
+      const typeWidth = doc.getTextWidth(typeLabel);
+      doc.text(typeLabel, Math.max(margin + 140, pageWidth - margin - 8 - typeWidth), y + 1);
+      doc.setTextColor(...PDF_COLOR.ink);
+      y += 20;
+
+      const infoA = findRegisterWordInfo(pair.wordA);
+      const infoB = findRegisterWordInfo(pair.wordB);
+      const defsA = normalizeStringList([...(pair.wordADefinitions || []), ...(infoA?.defs || [])]);
+      const defsB = normalizeStringList([...(pair.wordBDefinitions || []), ...(infoB?.defs || [])]);
+      const sentsA = normalizeStringList([...(pair.wordASentences || []), ...(infoA?.sents || [])]);
+      const sentsB = normalizeStringList([...(pair.wordBSentences || []), ...(infoB?.sents || [])]);
+      const sharedSents = normalizeStringList(pair.pairSentences || []);
+      const hasSharedSingleDef =
+        defsA.length > 0 &&
+        defsB.length > 0 &&
+        defsA.length === defsB.length &&
+        defsA.every((d, i) => d.toLowerCase() === defsB[i].toLowerCase());
+
+      const sides = [
+        { word: pair.wordA, tone: pair.wordATone, defs: hasSharedSingleDef ? [] : defsA, sents: sentsA },
+        { word: pair.wordB, tone: pair.wordBTone, defs: hasSharedSingleDef ? [] : defsB, sents: sentsB },
+      ];
+
+      for (const side of sides) {
+        ensureSpace(16);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(11);
+        doc.setTextColor(...PDF_COLOR.blueDeep);
+        doc.text(side.word, margin + 10, y);
+
+        const toneText = pdfFormatPairTone(side.tone);
+        if (toneText) {
+          const wordWidth = doc.getTextWidth(side.word);
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(9);
+          doc.setTextColor(...PDF_COLOR.inkSoft);
+          const toneLines = doc.splitTextToSize(`  (${toneText})`, maxWidth - 16 - wordWidth);
+          doc.text(toneLines, margin + 10 + wordWidth, y);
+          y += Math.max(13, toneLines.length * 11);
+        } else {
+          y += 13;
+        }
+        doc.setTextColor(...PDF_COLOR.ink);
+
+        doc.setFontSize(10);
+        side.defs.forEach((d) => {
+          const lines = doc.splitTextToSize(d, maxWidth - 26);
+          ensureSpace(lines.length * 12);
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(...PDF_COLOR.green);
+          doc.text("• ", margin + 14, y);
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(...PDF_COLOR.ink);
+          doc.text(lines, margin + 24, y);
+          y += lines.length * 12;
+        });
+
+        side.sents.forEach((s) => {
+          const sentLabel = "[Sentence] ";
+          doc.setFont("helvetica", "bold");
+          const labelWidth = doc.getTextWidth(`• ${sentLabel}`);
+          const lines = doc.splitTextToSize(s, maxWidth - 14 - labelWidth);
+          ensureSpace(lines.length * 12);
+          doc.setTextColor(...PDF_COLOR.blue);
+          doc.text(`• ${sentLabel}`, margin + 14, y);
+          doc.setFont("helvetica", "italic");
+          doc.setTextColor(...PDF_COLOR.ink);
+          doc.text(lines, margin + 14 + labelWidth, y);
+          y += lines.length * 12;
+        });
+
+        y += 4;
+      }
+
+      if (hasSharedSingleDef) {
+        doc.setFontSize(10);
+        defsA.forEach((d) => {
+          const sharedLabel = "[Shared Definition] ";
+          doc.setFont("helvetica", "bold");
+          const labelWidth = doc.getTextWidth(`• ${sharedLabel}`);
+          const lines = doc.splitTextToSize(d, maxWidth - 10 - labelWidth);
+          ensureSpace(lines.length * 12);
+          doc.setTextColor(...PDF_COLOR.green);
+          doc.text(`• ${sharedLabel}`, margin + 10, y);
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(...PDF_COLOR.ink);
+          doc.text(lines, margin + 10 + labelWidth, y);
+          y += lines.length * 12;
+        });
+      }
+
+      if (sharedSents.length) {
+        doc.setFontSize(10);
+        sharedSents.forEach((s) => {
+          const sentLabel = "[Pair Sentence] ";
+          doc.setFont("helvetica", "bold");
+          const labelWidth = doc.getTextWidth(`• ${sentLabel}`);
+          const lines = doc.splitTextToSize(s, maxWidth - 10 - labelWidth);
+          ensureSpace(lines.length * 12);
+          doc.setTextColor(...PDF_COLOR.blue);
+          doc.text(`• ${sentLabel}`, margin + 10, y);
+          doc.setFont("helvetica", "italic");
+          doc.setTextColor(...PDF_COLOR.ink);
+          doc.text(lines, margin + 10 + labelWidth, y);
+          y += lines.length * 12;
+        });
+      }
+
+      if (pair.nuanceNote) {
+        doc.setFontSize(10);
+        const nuanceLabel = "[Nuance / Trap] ";
+        doc.setFont("helvetica", "bold");
+        const labelWidth = doc.getTextWidth(`• ${nuanceLabel}`);
+        const lines = doc.splitTextToSize(pair.nuanceNote, maxWidth - 10 - labelWidth);
+        ensureSpace(lines.length * 12);
+        doc.setTextColor(...PDF_COLOR.purple);
+        doc.text(`• ${nuanceLabel}`, margin + 10, y);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(...PDF_COLOR.ink);
+        doc.text(lines, margin + 10 + labelWidth, y);
+        y += lines.length * 12;
+      }
+
+      y += 10;
+    }
+  }
+
+  return doc.output("blob");
+}
+
+function renderDifficultSection() {
+  updateDifficultNavBadge();
+  const listEl = document.getElementById("difficult-items-list");
+  if (!listEl) return;
+
+  if (!getDifficultWordsMode()) {
+    listEl.innerHTML = "";
+    return;
+  }
+
+  const { combined } = getFilteredDifficultItems();
 
   if (combined.length === 0) {
     const { total } = getDifficultCounts();
@@ -16386,6 +16893,100 @@ function initGlobalLayoutAndPairAppearanceControls() {
     }
   });
 
+  // Export JSON / Export PDF / Import JSON for Difficult Words & Pairs
+  const difficultExportJsonBtn = document.getElementById("difficult-export-json-btn");
+  const difficultExportPdfBtn = document.getElementById("difficult-export-pdf-btn");
+  const difficultImportBtn = document.getElementById("difficult-import-btn");
+  const difficultImportFileInput = document.getElementById("difficult-import-file-input");
+  const difficultImportDriveBtn = document.getElementById("difficult-import-drive-btn");
+
+  difficultExportJsonBtn?.addEventListener("click", async () => {
+    const { total } = getDifficultCounts();
+    if (total === 0) {
+      alert("No difficult words or pairs to export yet.");
+      return;
+    }
+    const payload = buildDifficultExportPayload();
+    if (payload.entries.length === 0 && payload.wordPairs.length === 0) {
+      alert("No difficult items match the current filter or search.");
+      return;
+    }
+    const defaultName = `difficult-vocab-${payload.scope.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase()}`;
+    const chosenName = window.prompt("Name this JSON file:", defaultName);
+    if (chosenName === null) return;
+
+    const jsonOutput = {
+      exportedAt: payload.exportedAt,
+      scope: payload.scope,
+      books: payload.books,
+      wordPairs: payload.wordPairs,
+    };
+    const blob = new Blob([JSON.stringify(jsonOutput, null, 2)], { type: "application/json" });
+    await deliverDifficultExport(blob, `${chosenName || defaultName}.json`, "application/json");
+  });
+
+  difficultExportPdfBtn?.addEventListener("click", async () => {
+    const { total } = getDifficultCounts();
+    if (total === 0) {
+      alert("No difficult words or pairs to export yet.");
+      return;
+    }
+    const payload = buildDifficultExportPayload();
+    if (payload.entries.length === 0 && payload.wordPairs.length === 0) {
+      alert("No difficult items match the current filter or search.");
+      return;
+    }
+    if (!window.jspdf) {
+      alert("The PDF library didn't load — check your internet connection and try again.");
+      return;
+    }
+
+    const defaultName = `difficult-vocab-${payload.scope.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase()}`;
+    const chosenName = window.prompt("Name this PDF file:", defaultName);
+    if (chosenName === null) return;
+
+    difficultExportPdfBtn.disabled = true;
+    difficultExportPdfBtn.textContent = "Building PDF…";
+    try {
+      const blob = await perfTimeAsync("Difficult PDF Export", () => buildDifficultPdfBlob(payload));
+      await deliverDifficultExport(blob, `${chosenName || defaultName}.pdf`, "application/pdf");
+    } catch (err) {
+      console.error("Difficult PDF export failed:", err);
+      alert("Something went wrong building the PDF. Please try again.");
+    } finally {
+      difficultExportPdfBtn.disabled = false;
+      difficultExportPdfBtn.textContent = "Export PDF";
+    }
+  });
+
+  difficultImportBtn?.addEventListener("click", () => difficultImportFileInput?.click());
+
+  difficultImportFileInput?.addEventListener("change", () => {
+    const file = difficultImportFileInput.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(reader.result);
+        const result = mergeImportedJson(parsed, { markAsDifficult: true });
+        alert(formatDifficultImportAlert(result));
+      } catch (err) {
+        if (err.message === "no-entries") {
+          alert("This file doesn't contain any recognizable entries.");
+        } else {
+          console.error("Difficult import failed:", err);
+          alert("Couldn't read that file — please make sure it's a JSON export from this app.");
+        }
+      } finally {
+        difficultImportFileInput.value = "";
+      }
+    };
+    reader.readAsText(file);
+  });
+
+  difficultImportDriveBtn?.addEventListener("click", () => openDriveImportModal({ markAsDifficult: true }));
+
   [
     ["pair-shared-sat-input", "pair-shared-sat-value", PAIR_SHARED_SAT_KEY, getPairSharedDefSat],
     ["pair-shared-tint-input", "pair-shared-tint-value", PAIR_SHARED_TINT_KEY, getPairSharedDefTint],
@@ -16466,30 +17067,46 @@ function pairDedupeKey(pair) {
   return `${pair.wordA.trim().toLowerCase()}|${pair.wordB.trim().toLowerCase()}|${pair.pairType}`;
 }
 
-function mergeImportedWordPairs(incomingPairs) {
-  if (!Array.isArray(incomingPairs) || incomingPairs.length === 0) return 0;
+function mergeImportedWordPairs(incomingPairs, { markAsDifficult = false, detailed = false } = {}) {
+  if (!Array.isArray(incomingPairs) || incomingPairs.length === 0) {
+    return detailed ? { added: 0, markedDifficult: 0 } : 0;
+  }
   const existingIds = new Set(wordPairs.map((p) => p.id));
-  const existingKeys = new Set(wordPairs.map(pairDedupeKey));
+  const existingByKey = new Map(wordPairs.map((p) => [pairDedupeKey(p), p]));
   let added = 0;
+  let markedDifficult = 0;
 
   incomingPairs.forEach((raw) => {
     const normalized = normalizeWordPair(raw);
     if (!normalized.wordA || !normalized.wordB) return;
     const key = pairDedupeKey(normalized);
-    if (existingKeys.has(key)) return;
+    const existing = existingByKey.get(key);
+    if (existing) {
+      if (markAsDifficult && !existing.isDifficult) {
+        existing.isDifficult = true;
+        existing.difficultAddedAt = typeof raw?.difficultAddedAt === "number" ? raw.difficultAddedAt : Date.now();
+        markedDifficult++;
+      }
+      return;
+    }
     if (existingIds.has(normalized.id)) {
       normalized.id = generateId();
     }
+    if (markAsDifficult) {
+      normalized.isDifficult = true;
+      normalized.difficultAddedAt =
+        typeof normalized.difficultAddedAt === "number" ? normalized.difficultAddedAt : Date.now();
+    }
     existingIds.add(normalized.id);
-    existingKeys.add(key);
+    existingByKey.set(key, normalized);
     wordPairs.push(normalized);
     added++;
   });
 
-  if (added > 0) {
+  if (added > 0 || markedDifficult > 0) {
     saveWordPairs();
   }
-  return added;
+  return detailed ? { added, markedDifficult } : added;
 }
 
 function refreshWordPairsAfterSync() {

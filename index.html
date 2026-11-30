@@ -1853,6 +1853,23 @@
           <button type="button" class="pair-filter-chip" data-diff-filter="pairs">Word Pairs</button>
         </div>
       </div>
+
+      <div class="export-import-row difficult-export-import-row" id="difficult-export-import-row">
+        <button type="button" id="difficult-export-json-btn" class="btn btn-secondary btn-small">Export JSON</button>
+        <button type="button" id="difficult-export-pdf-btn" class="btn btn-secondary btn-small">Export PDF</button>
+        <button type="button" id="difficult-import-btn" class="btn btn-secondary btn-small">Import JSON</button>
+        <input type="file" id="difficult-import-file-input" accept="application/json" class="hidden">
+        <button type="button" id="difficult-import-drive-btn" class="btn btn-secondary btn-small hidden" title="Import a JSON file this app has saved to your Google Drive">Import from Drive</button>
+        <span class="export-dest-group">
+          <label class="export-dest-check" title="Download the file to this device">
+            <input type="checkbox" id="difficult-export-local-checkbox" checked><span>Download</span>
+          </label>
+          <label class="export-dest-check hidden" id="difficult-export-drive-check-wrap" title="Also save a copy to your connected Google Drive">
+            <input type="checkbox" id="difficult-export-drive-checkbox"><span>Save to Drive</span>
+          </label>
+        </span>
+        <span class="export-hint" id="difficult-export-hint">Exports difficult items matching the active filter and search above.</span>
+      </div>
     </div>
 
     <div id="difficult-items-list" class="difficult-items-list"></div>
