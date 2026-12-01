@@ -543,12 +543,46 @@
           <div class="bubbly-toggle-row">
             <div class="bubbly-toggle-label">
               <span class="bubbly-toggle-title">🔘 Button Wiggle</span>
-              <span class="bubbly-toggle-hint">Membrane sway on buttons when hovered/pressed</span>
+              <span class="bubbly-toggle-hint">Membrane sway on buttons after pressing them</span>
             </div>
             <label class="switch" for="button-wiggle-toggle">
               <input type="checkbox" id="button-wiggle-toggle">
               <span class="switch-track"><span class="switch-thumb"></span></span>
             </label>
+          </div>
+
+          <div class="slider-field-row" id="button-wiggle-duration-row">
+            <div class="slider-field-label">
+              <label for="button-wiggle-duration-input">Button wiggle duration</label>
+              <span id="button-wiggle-duration-value" class="slider-value">0.90s (900ms) · Default</span>
+            </div>
+            <div class="slider-calibrated-wrap" style="--calibrated-ratio: 0.12766;">
+              <input type="range" id="button-wiggle-duration-input" min="300" max="5000" step="50" value="900" list="button-wiggle-duration-ticks">
+              <datalist id="button-wiggle-duration-ticks">
+                <option value="900" label="Best"></option>
+              </datalist>
+              <button type="button" id="button-wiggle-duration-default-btn" class="slider-calibrated-marker" title="Reset duration to calibrated default (0.90s / 900ms)">
+                <span>Best (0.90s)</span>
+              </button>
+            </div>
+            <p class="storage-sync-hint">How long a button wiggles after being pressed before settling.</p>
+          </div>
+
+          <div class="slider-field-row" id="button-wiggle-speed-row">
+            <div class="slider-field-label">
+              <label for="button-wiggle-speed-input">Button wiggle speed</label>
+              <span id="button-wiggle-speed-value" class="slider-value">100% (450ms/cycle) · Default</span>
+            </div>
+            <div class="slider-calibrated-wrap" style="--calibrated-ratio: 0.25;">
+              <input type="range" id="button-wiggle-speed-input" min="50" max="250" step="5" value="100" list="button-wiggle-speed-ticks">
+              <datalist id="button-wiggle-speed-ticks">
+                <option value="100" label="Best"></option>
+              </datalist>
+              <button type="button" id="button-wiggle-speed-default-btn" class="slider-calibrated-marker" title="Reset speed to calibrated default (100% / 450ms cycle)">
+                <span>Best (100%)</span>
+              </button>
+            </div>
+            <p class="storage-sync-hint">How fast the membrane oscillates after a button is pressed.</p>
           </div>
 
           <div class="bubbly-toggle-row">

@@ -110,6 +110,8 @@ const BUBBLE_SPECULAR_STORAGE = "litVocabBubbleSpecular";
 // see no change until they actively turn one off — same "on unless you
 // opt out" pattern as DEFAULT_BUBBLE_MODE.
 const BUTTON_WIGGLE_STORAGE = "litVocabButtonWiggle";
+const BUTTON_WIGGLE_DURATION_STORAGE = "litVocabButtonWiggleDurationMs";
+const BUTTON_WIGGLE_SPEED_STORAGE = "litVocabButtonWiggleSpeed";
 const PANEL_WIGGLE_STORAGE = "litVocabPanelWiggle";
 const FISH_MODE_STORAGE = "litVocabFishMode";
 const FISH_SPECIES_STORAGE = "litVocabFishSpecies";
@@ -188,6 +190,13 @@ const PANEL_WHITENESS_LEGACY_STORAGE = "litVocabPanelWhiteness";
 // replacement, so existing users don't get a visual change until they opt in.
 const DEFAULT_BUBBLE_REFRACTION = false;
 const DEFAULT_BUTTON_WIGGLE = true;
+const DEFAULT_BUTTON_WIGGLE_DURATION_MS = 900; // 2 full calibrated 450ms cycles
+const BUTTON_WIGGLE_DURATION_MIN_MS = 300;
+const BUTTON_WIGGLE_DURATION_MAX_MS = 5000;
+const DEFAULT_BUTTON_WIGGLE_SPEED = 100; // % — calibrated 450ms per cycle
+const BUTTON_WIGGLE_SPEED_MIN = 50;
+const BUTTON_WIGGLE_SPEED_MAX = 250;
+const BUTTON_WIGGLE_BASE_CYCLE_MS = 450;
 const DEFAULT_PANEL_WIGGLE = true;
 const DEFAULT_BUBBLE_TENSION = 50;  // % — matches the slider's initial value in index.html
 const DEFAULT_BUBBLE_SPECULAR = 75; // % — matches the slider's initial value in index.html
@@ -612,6 +621,14 @@ const panelWhitenessSubInput = document.getElementById("panel-whiteness-sub-inpu
 const panelWhitenessSubValue = document.getElementById("panel-whiteness-sub-value");
 const bubbleRefractionToggle = document.getElementById("bubble-refraction-toggle");
 const buttonWiggleToggle = document.getElementById("button-wiggle-toggle");
+const buttonWiggleDurationRow = document.getElementById("button-wiggle-duration-row");
+const buttonWiggleDurationInput = document.getElementById("button-wiggle-duration-input");
+const buttonWiggleDurationValue = document.getElementById("button-wiggle-duration-value");
+const buttonWiggleDurationDefaultBtn = document.getElementById("button-wiggle-duration-default-btn");
+const buttonWiggleSpeedRow = document.getElementById("button-wiggle-speed-row");
+const buttonWiggleSpeedInput = document.getElementById("button-wiggle-speed-input");
+const buttonWiggleSpeedValue = document.getElementById("button-wiggle-speed-value");
+const buttonWiggleSpeedDefaultBtn = document.getElementById("button-wiggle-speed-default-btn");
 const panelWiggleToggle = document.getElementById("panel-wiggle-toggle");
 const bubbleTensionInput = document.getElementById("bubble-tension-input");
 const bubbleTensionValue = document.getElementById("bubble-tension-value");
@@ -3645,14 +3662,81 @@ function applyBubblyMode() {
   const on = getBubblyMode();
   document.body.classList.toggle("bubbly-mode", on);
   if (on) {
-    // All four are lazy/guarded internally — cheap to call on every
+    // All lazy/guarded internally — cheap to call on every
     // toggle, they only actually do work the first time this fires.
     initBubbleTilt();
+    initButtonWiggleOnPress();
     initBubbleSpecularTracking();
     initBubbleField();
     initFishField();
+  } else {
+    stopAllButtonWiggles();
   }
   applyBubbleMode();
+}
+
+// ---------- Timed post-press button wiggle ----------
+// Buttons stay completely steady on mouse hover and only begin wiggling
+// after being pressed/clicked, wiggling for getButtonWiggleDurationMs()
+// (calibrated default 900ms, adjustable 300ms-5000ms in 50ms steps) before
+// smoothly settling back to rest.
+let buttonWigglePressInitDone = false;
+const buttonWiggleTimers = new WeakMap();
+
+function stopButtonWiggle(el) {
+  if (!el) return;
+  const timer = buttonWiggleTimers.get(el);
+  if (timer) {
+    clearTimeout(timer);
+    buttonWiggleTimers.delete(el);
+  }
+  el.classList.remove("is-wiggling");
+}
+
+function stopAllButtonWiggles() {
+  document.querySelectorAll(".is-wiggling").forEach((el) => stopButtonWiggle(el));
+}
+
+function triggerButtonWiggle(btn) {
+  if (!btn || btn.disabled) return;
+  const wasWiggling = btn.classList.contains("is-wiggling");
+  stopButtonWiggle(btn);
+  if (wasWiggling) {
+    // Force reflow so rapid repeat clicks cleanly restart the wiggle cycle.
+    void btn.offsetWidth;
+  }
+  btn.classList.add("is-wiggling");
+  const durationMs = getButtonWiggleDurationMs();
+  const timer = setTimeout(() => {
+    buttonWiggleTimers.delete(btn);
+    btn.classList.remove("is-wiggling");
+  }, durationMs);
+  buttonWiggleTimers.set(btn, timer);
+}
+
+function initButtonWiggleOnPress() {
+  if (buttonWigglePressInitDone || PREFERS_REDUCED_MOTION) return;
+  buttonWigglePressInitDone = true;
+
+  // Use capture phase so buttons that call stopPropagation() still wiggle
+  // reliably right after they are pressed.
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (
+        !document.body.classList.contains("bubbly-mode") ||
+        !document.body.classList.contains("button-wiggle-on")
+      ) {
+        return;
+      }
+      const btn = e.target.closest ? e.target.closest(BUBBLE_TILT_SELECTOR) : null;
+      if (!btn) return;
+      triggerButtonWiggle(btn);
+    },
+    true
+  );
+
+  window.addEventListener("blur", stopAllButtonWiggles);
 }
 
 // ---------- 3D pointer tilt ("pop out of the screen") ----------
@@ -6698,6 +6782,93 @@ function setButtonWiggle(on) {
   }
 }
 
+function getButtonWiggleDurationMs() {
+  try {
+    return clampRange(
+      localStorage.getItem(BUTTON_WIGGLE_DURATION_STORAGE),
+      BUTTON_WIGGLE_DURATION_MIN_MS,
+      BUTTON_WIGGLE_DURATION_MAX_MS,
+      DEFAULT_BUTTON_WIGGLE_DURATION_MS
+    );
+  } catch (err) {
+    return DEFAULT_BUTTON_WIGGLE_DURATION_MS;
+  }
+}
+
+function setButtonWiggleDurationMs(ms) {
+  const clamped = clampRange(
+    ms,
+    BUTTON_WIGGLE_DURATION_MIN_MS,
+    BUTTON_WIGGLE_DURATION_MAX_MS,
+    DEFAULT_BUTTON_WIGGLE_DURATION_MS
+  );
+  try {
+    localStorage.setItem(BUTTON_WIGGLE_DURATION_STORAGE, String(clamped));
+  } catch (err) {
+    // non-fatal
+  }
+}
+
+function formatButtonWiggleDuration(ms) {
+  const clamped = clampRange(
+    ms,
+    BUTTON_WIGGLE_DURATION_MIN_MS,
+    BUTTON_WIGGLE_DURATION_MAX_MS,
+    DEFAULT_BUTTON_WIGGLE_DURATION_MS
+  );
+  const base = `${(clamped / 1000).toFixed(2)}s (${clamped}ms)`;
+  return clamped === DEFAULT_BUTTON_WIGGLE_DURATION_MS ? `${base} · Default` : base;
+}
+
+function getButtonWiggleSpeed() {
+  try {
+    return clampRange(
+      localStorage.getItem(BUTTON_WIGGLE_SPEED_STORAGE),
+      BUTTON_WIGGLE_SPEED_MIN,
+      BUTTON_WIGGLE_SPEED_MAX,
+      DEFAULT_BUTTON_WIGGLE_SPEED
+    );
+  } catch (err) {
+    return DEFAULT_BUTTON_WIGGLE_SPEED;
+  }
+}
+
+function setButtonWiggleSpeed(pct) {
+  const clamped = clampRange(
+    pct,
+    BUTTON_WIGGLE_SPEED_MIN,
+    BUTTON_WIGGLE_SPEED_MAX,
+    DEFAULT_BUTTON_WIGGLE_SPEED
+  );
+  try {
+    localStorage.setItem(BUTTON_WIGGLE_SPEED_STORAGE, String(clamped));
+  } catch (err) {
+    // non-fatal
+  }
+}
+
+function getButtonWiggleCycleMs(speedPct = getButtonWiggleSpeed()) {
+  const clamped = clampRange(
+    speedPct,
+    BUTTON_WIGGLE_SPEED_MIN,
+    BUTTON_WIGGLE_SPEED_MAX,
+    DEFAULT_BUTTON_WIGGLE_SPEED
+  );
+  return Math.round((BUTTON_WIGGLE_BASE_CYCLE_MS * 100) / clamped);
+}
+
+function formatButtonWiggleSpeed(pct) {
+  const clamped = clampRange(
+    pct,
+    BUTTON_WIGGLE_SPEED_MIN,
+    BUTTON_WIGGLE_SPEED_MAX,
+    DEFAULT_BUTTON_WIGGLE_SPEED
+  );
+  const cycleMs = getButtonWiggleCycleMs(clamped);
+  const base = `${clamped}% (${cycleMs}ms/cycle)`;
+  return clamped === DEFAULT_BUTTON_WIGGLE_SPEED ? `${base} · Default` : base;
+}
+
 function getPanelWiggle() {
   try {
     const raw = localStorage.getItem(PANEL_WIGGLE_STORAGE);
@@ -6754,9 +6925,22 @@ function applyBubbleRealismPrefs() {
   // --def-text-scale is stored as a ratio rather than a percent string.
   root.setProperty("--bubble-tension", String(getBubbleTension()));
   root.setProperty("--bubble-specular", String(getBubbleSpecular()));
+  root.setProperty("--button-wiggle-cycle", `${getButtonWiggleCycleMs()}ms`);
+  const wiggleOn = getButtonWiggle();
   document.body.classList.toggle("bubble-refraction-on", getBubbleRefraction());
-  document.body.classList.toggle("button-wiggle-on", getButtonWiggle());
+  document.body.classList.toggle("button-wiggle-on", wiggleOn);
   document.body.classList.toggle("panel-wiggle-on", getPanelWiggle());
+  if (!wiggleOn) stopAllButtonWiggles();
+  if (buttonWiggleDurationInput) buttonWiggleDurationInput.disabled = !wiggleOn;
+  if (buttonWiggleDurationDefaultBtn) buttonWiggleDurationDefaultBtn.disabled = !wiggleOn;
+  if (buttonWiggleDurationRow) {
+    buttonWiggleDurationRow.style.opacity = wiggleOn ? "" : "0.55";
+  }
+  if (buttonWiggleSpeedInput) buttonWiggleSpeedInput.disabled = !wiggleOn;
+  if (buttonWiggleSpeedDefaultBtn) buttonWiggleSpeedDefaultBtn.disabled = !wiggleOn;
+  if (buttonWiggleSpeedRow) {
+    buttonWiggleSpeedRow.style.opacity = wiggleOn ? "" : "0.55";
+  }
 }
 
 // ---- 🖼️ Wallpaper: storage + apply ------------------------------------
@@ -7695,6 +7879,48 @@ buttonWiggleToggle?.addEventListener("change", () => {
   applyBubbleRealismPrefs();
 });
 
+buttonWiggleDurationInput?.addEventListener("input", () => {
+  const ms = Number(buttonWiggleDurationInput.value);
+  if (buttonWiggleDurationValue) {
+    buttonWiggleDurationValue.textContent = formatButtonWiggleDuration(ms);
+  }
+  setButtonWiggleDurationMs(ms);
+});
+
+const resetWiggleDurationToDefault = () => {
+  if (!buttonWiggleDurationInput || buttonWiggleDurationInput.disabled) return;
+  buttonWiggleDurationInput.value = DEFAULT_BUTTON_WIGGLE_DURATION_MS;
+  if (buttonWiggleDurationValue) {
+    buttonWiggleDurationValue.textContent = formatButtonWiggleDuration(DEFAULT_BUTTON_WIGGLE_DURATION_MS);
+  }
+  setButtonWiggleDurationMs(DEFAULT_BUTTON_WIGGLE_DURATION_MS);
+};
+
+buttonWiggleDurationDefaultBtn?.addEventListener("click", resetWiggleDurationToDefault);
+buttonWiggleDurationInput?.addEventListener("dblclick", resetWiggleDurationToDefault);
+
+buttonWiggleSpeedInput?.addEventListener("input", () => {
+  const pct = Number(buttonWiggleSpeedInput.value);
+  if (buttonWiggleSpeedValue) {
+    buttonWiggleSpeedValue.textContent = formatButtonWiggleSpeed(pct);
+  }
+  setButtonWiggleSpeed(pct);
+  applyBubbleRealismPrefs();
+});
+
+const resetWiggleSpeedToDefault = () => {
+  if (!buttonWiggleSpeedInput || buttonWiggleSpeedInput.disabled) return;
+  buttonWiggleSpeedInput.value = DEFAULT_BUTTON_WIGGLE_SPEED;
+  if (buttonWiggleSpeedValue) {
+    buttonWiggleSpeedValue.textContent = formatButtonWiggleSpeed(DEFAULT_BUTTON_WIGGLE_SPEED);
+  }
+  setButtonWiggleSpeed(DEFAULT_BUTTON_WIGGLE_SPEED);
+  applyBubbleRealismPrefs();
+};
+
+buttonWiggleSpeedDefaultBtn?.addEventListener("click", resetWiggleSpeedToDefault);
+buttonWiggleSpeedInput?.addEventListener("dblclick", resetWiggleSpeedToDefault);
+
 panelWiggleToggle?.addEventListener("change", () => {
   setPanelWiggle(panelWiggleToggle.checked);
   applyBubbleRealismPrefs();
@@ -7815,6 +8041,8 @@ resetDisplayBtn.addEventListener("click", () => {
   setBubbleTension(DEFAULT_BUBBLE_TENSION);
   setBubbleSpecular(DEFAULT_BUBBLE_SPECULAR);
   setButtonWiggle(DEFAULT_BUTTON_WIGGLE);
+  setButtonWiggleDurationMs(DEFAULT_BUTTON_WIGGLE_DURATION_MS);
+  setButtonWiggleSpeed(DEFAULT_BUTTON_WIGGLE_SPEED);
   setPanelWiggle(DEFAULT_PANEL_WIGGLE);
   setWallpaperDim(DEFAULT_WALLPAPER_DIM);
   setWallpaperBlur(DEFAULT_WALLPAPER_BLUR);
@@ -7859,6 +8087,20 @@ function initDisplayUI() {
   }
   if (bubbleRefractionToggle) bubbleRefractionToggle.checked = getBubbleRefraction();
   if (buttonWiggleToggle) buttonWiggleToggle.checked = getButtonWiggle();
+  if (buttonWiggleDurationInput) {
+    const bwMs = getButtonWiggleDurationMs();
+    buttonWiggleDurationInput.value = bwMs;
+    if (buttonWiggleDurationValue) {
+      buttonWiggleDurationValue.textContent = formatButtonWiggleDuration(bwMs);
+    }
+  }
+  if (buttonWiggleSpeedInput) {
+    const bwSpeed = getButtonWiggleSpeed();
+    buttonWiggleSpeedInput.value = bwSpeed;
+    if (buttonWiggleSpeedValue) {
+      buttonWiggleSpeedValue.textContent = formatButtonWiggleSpeed(bwSpeed);
+    }
+  }
   if (panelWiggleToggle) panelWiggleToggle.checked = getPanelWiggle();
   if (bubbleTensionInput) {
     const bt = getBubbleTension();
@@ -9812,17 +10054,8 @@ if ("speechSynthesis" in window) {
   loadVoices();
   window.speechSynthesis.onvoiceschanged = loadVoices;
 
-  // On Chrome/Edge (and mobile browsers), getVoices() often returns an
-  // empty list right at page load — the voice list only populates once
-  // the "voiceschanged" event fires, and the underlying synthesis
-  // service itself can be idle/asleep until first used. If someone
-  // clicks a pronunciation button in that window, pickVoice() finds
-  // nothing, so playAudioChain() skips straight to the Google Translate
-  // network fallback (or the default-voice synthesis, which also has to
-  // wake the engine cold) — both of which are slower than a warm,
-  // voice-matched call. Speaking a silent, empty utterance right away
-  // wakes the engine and nudges the voice list to populate before the
-  // person has had a chance to click anything.
+  // Speak a silent, empty utterance right away to wake the speech synthesis
+  // engine and encourage the browser to populate getVoices() early.
   try {
     const warmUp = new SpeechSynthesisUtterance("");
     warmUp.volume = 0;
@@ -9832,42 +10065,68 @@ if ("speechSynthesis" in window) {
   }
 }
 
-// Given several voices that all technically match, prefer Chrome's own
-// "Google UK English Female/Male" / "Google US English" voices — these
-// are the same higher-quality, server-rendered voices behind Google's
-// own search pronunciation widget, and sound far more natural/accurate
-// than most OS-bundled voices (Microsoft's David/Zira, etc). Only
-// matters when >1 candidate shares a locale; falls back to the first
-// candidate otherwise.
-function preferGoogleVoice(candidates) {
+// Prefer on-device (localService === true) voices so speech starts
+// instantaneously (~10ms) instead of stalling on remote server-streamed
+// voices (like Chrome's remote "Google US/UK English" voices which can
+// add 500ms-2000ms of network round-trip latency per click). Falls back
+// to remote voices only if no local voice matches the accent.
+function preferBestVoice(candidates) {
   if (!candidates.length) return null;
-  return candidates.find((v) => v.name.toLowerCase().includes("google")) || candidates[0];
+  const local = candidates.filter((v) => v.localService === true);
+  const pool = local.length ? local : candidates;
+  const preferredHints = [
+    "natural",
+    "enhanced",
+    "premium",
+    "samantha",
+    "daniel",
+    "kate",
+    "serena",
+    "alex",
+    "aria",
+    "sonia",
+    "ryan",
+    "hazel",
+    "google",
+  ];
+  for (const hint of preferredHints) {
+    const hit = pool.find((v) => v.name.toLowerCase().includes(hint));
+    if (hit) return hit;
+  }
+  return pool[0];
 }
 
 function pickVoice(accent) {
+  if (!availableVoices.length && "speechSynthesis" in window) {
+    loadVoices();
+  }
   const isUK = accent === "uk";
   const targetLang = isUK ? "en-GB" : "en-US";
+  const targetLower = targetLang.toLowerCase();
 
-  // Exact locale match first — prefer a "Google ..." voice among them.
-  const exactMatches = availableVoices.filter((v) => v.lang === targetLang);
-  if (exactMatches.length) return preferGoogleVoice(exactMatches);
+  // Exact locale match first (case-insensitive for cross-OS safety).
+  const exactMatches = availableVoices.filter(
+    (v) => (v.lang || "").replace("_", "-").toLowerCase() === targetLower
+  );
+  if (exactMatches.length) return preferBestVoice(exactMatches);
 
   // Some browsers/OSes expose accent-appropriate voices under names
   // rather than a clean lang tag — match on those before giving up.
   const nameHints = isUK
-    ? ["uk english", "british", "daniel", "kate", "hazel", "arthur", "english (united kingdom)"]
+    ? ["uk english", "british", "daniel", "kate", "serena", "hazel", "arthur", "sonia", "ryan", "english (united kingdom)"]
     : ["us english", "american", "samantha", "alex", "zira", "aria", "david", "english (united states)"];
-  const nameMatches = availableVoices.filter((v) => nameHints.some((hint) => v.name.toLowerCase().includes(hint)));
-  if (nameMatches.length) return preferGoogleVoice(nameMatches);
+  const nameMatches = availableVoices.filter((v) =>
+    nameHints.some((hint) => v.name.toLowerCase().includes(hint))
+  );
+  if (nameMatches.length) return preferBestVoice(nameMatches);
 
-  // Broader "any English voice" fallback — but explicitly excluding the
-  // OTHER accent's exact locale. Without this exclusion, asking for
-  // "uk" on a system with only an en-US voice installed would silently
-  // hand back that en-US voice, making the "British" button sound
-  // identical to "American" (which looked like British "not working").
-  const otherLang = isUK ? "en-US" : "en-GB";
-  const broadMatches = availableVoices.filter((v) => v.lang?.startsWith("en") && v.lang !== otherLang);
-  return preferGoogleVoice(broadMatches);
+  // Broader "any English voice" fallback excluding the opposite accent's exact locale.
+  const otherLang = isUK ? "en-us" : "en-gb";
+  const broadMatches = availableVoices.filter((v) => {
+    const normLang = (v.lang || "").replace("_", "-").toLowerCase();
+    return normLang.startsWith("en") && normLang !== otherLang;
+  });
+  return preferBestVoice(broadMatches);
 }
 
 function speakWithBrowserTTS(word, accent, voice = pickVoice(accent)) {
@@ -9875,97 +10134,220 @@ function speakWithBrowserTTS(word, accent, voice = pickVoice(accent)) {
     alert("Sorry, your browser doesn't support speech synthesis.");
     return;
   }
-  window.speechSynthesis.cancel();
+  const synth = window.speechSynthesis;
+  if (synth.speaking || synth.pending) {
+    synth.cancel();
+  }
+  if (synth.paused) {
+    synth.resume();
+  }
   const utterance = new SpeechSynthesisUtterance(word);
   if (voice) {
     utterance.voice = voice;
     utterance.lang = voice.lang;
   } else {
     utterance.lang = accent === "uk" ? "en-GB" : "en-US";
-    // No matching (or even close) system voice was found for this
-    // accent specifically — the browser will still speak using its
-    // default voice, but let the person know why it may not sound
-    // authentically British/American rather than leaving it a mystery.
-    if (accent === "uk") {
-      console.warn("No British (en-GB) voice found on this device — using the browser's default voice instead.");
-    }
   }
-  utterance.rate = 0.9;
-  // SpeechSynthesisUtterance.volume is 0-1 — browsers clamp anything
-  // above 1 back down to 1, so In-App Volume applies (0-100%) but
-  // there's no way to go louder than "normal" for synthesized speech.
+  utterance.rate = 0.92;
   utterance.volume = getAppVolume() / 100;
-  window.speechSynthesis.speak(utterance);
+  synth.speak(utterance);
 }
 
-// Google doesn't publish a public API for the pronunciation widget seen in
-// Google Search (that's an internal, undocumented service) — but Google
-// Translate's spoken-word endpoint is the closest real-time, no-key voice
-// that's actually reachable from a browser. It's unofficial (not a
-// documented API, so it can change or get rate-limited without notice).
-// Crucially, it has NO accent parameter at all — "tl=en" always returns
-// the exact same single generic voice no matter what accent was asked
-// for, which is why it's no longer tried before a genuinely
-// accent-matched system voice (see playAudioChain below).
 function googleTranslateTtsUrl(word) {
   return `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&q=${encodeURIComponent(word)}&tl=en`;
 }
 
-// Remote clips (dictionary audio, Google Translate TTS) have no built-in
-// timeout: if the request stalls — slow network, a dead-but-not-erroring
-// URL, a host that never responds — the browser's "error" event simply
-// never fires, so the returned promise hangs forever and playAudioChain()
-// sits there waiting on it before it can fall through to the next option
-// (a matched system voice, then on-device speech synthesis). That silent
-// hang is what actually produces the "sometimes there's a big delay
-// before any sound plays" behavior. Capping how long we wait fixes it:
-// after AUDIO_LOAD_TIMEOUT_MS the promise rejects and playAudioChain()
-// moves on immediately to the next fallback.
-const AUDIO_LOAD_TIMEOUT_MS = 1500;
+// Keep uncached remote clip wait ultra-short (280ms) so clicking or pressing
+// a shortcut NEVER stalls for 1.5s+ on slow/blocked servers before instant TTS.
+const AUDIO_LOAD_TIMEOUT_MS = 280;
+const AUDIO_CLIP_CACHE_MAX = 150;
 
-// Cache of URLs we've already kicked off a background fetch for, so
-// re-running the auto-lookup (e.g. the person edits the word slightly
-// and the debounce fires again) doesn't start a duplicate download of
-// clips already in flight or already cached.
-const preloadedAudioUrls = new Set();
+// In-memory decoded/preloaded audio cache:
+// normalized URL -> { status: "loading" | "ready" | "error", blobUrl, audio, promise }
+const audioClipCache = new Map();
+const failedAudioUrls = new Set();
+let activePlaybackAudio = null;
+
+function stopActivePlaybackAudio() {
+  if (!activePlaybackAudio) return;
+  try {
+    activePlaybackAudio.pause();
+    activePlaybackAudio.currentTime = 0;
+  } catch (err) {
+    // non-fatal
+  }
+  activePlaybackAudio = null;
+}
+
+function evictOldestAudioCacheIfNeeded() {
+  while (audioClipCache.size >= AUDIO_CLIP_CACHE_MAX) {
+    const oldestKey = audioClipCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldEntry = audioClipCache.get(oldestKey);
+    audioClipCache.delete(oldestKey);
+    if (oldEntry?.blobUrl) {
+      try {
+        URL.revokeObjectURL(oldEntry.blobUrl);
+      } catch (err) {
+        // non-fatal
+      }
+    }
+  }
+}
 
 function preloadAudioUrl(url) {
   const normalized = normalizeAudioUrl(url);
-  if (!normalized || preloadedAudioUrls.has(normalized)) return;
-  preloadedAudioUrls.add(normalized);
-  const audio = new Audio();
-  audio.preload = "auto";
-  audio.src = normalized; // browser starts fetching immediately
+  if (!normalized || failedAudioUrls.has(normalized)) return null;
+  if (audioClipCache.has(normalized)) return audioClipCache.get(normalized);
+
+  evictOldestAudioCacheIfNeeded();
+  const record = {
+    status: "loading",
+    blobUrl: null,
+    audio: null,
+    promise: null,
+  };
+  audioClipCache.set(normalized, record);
+
+  record.promise = (async () => {
+    try {
+      const res = await fetch(normalized, { mode: "cors", cache: "force-cache" });
+      if (!res.ok) {
+        failedAudioUrls.add(normalized);
+        record.status = "error";
+        return null;
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) {
+        failedAudioUrls.add(normalized);
+        record.status = "error";
+        return null;
+      }
+      record.blobUrl = URL.createObjectURL(blob);
+      record.status = "ready";
+      return record;
+    } catch (fetchErr) {
+      // If CORS blocks fetch() bytes, fall back to warming an HTMLAudioElement
+      return await new Promise((resolve) => {
+        const preAudio = new Audio();
+        preAudio.preload = "auto";
+        let settled = false;
+        const finish = (ok, permanentError = false) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (ok) {
+            record.audio = preAudio;
+            record.status = "ready";
+            resolve(record);
+          } else {
+            if (permanentError) failedAudioUrls.add(normalized);
+            else audioClipCache.delete(normalized);
+            record.status = "error";
+            resolve(null);
+          }
+        };
+        const timer = setTimeout(() => finish(false, false), 3000);
+        preAudio.addEventListener("canplay", () => finish(true), { once: true });
+        preAudio.addEventListener("error", () => finish(false, true), { once: true });
+        preAudio.src = normalized;
+      });
+    }
+  })();
+
+  return record;
 }
 
-function tryPlayAudio(url) {
-  return new Promise((resolve, reject) => {
-    const audio = new Audio(url);
-    audio.volume = getAppVolume() / 100; // In-App Volume (see VOLUME section above)
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      audio.src = ""; // abort the pending load/request
-      reject(new Error("timed out"));
-    }, AUDIO_LOAD_TIMEOUT_MS);
-    const finish = (fn, arg) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(arg);
-    };
-    audio.addEventListener("error", () => finish(reject, new Error("load error")), { once: true });
-    audio.play().then(() => finish(resolve)).catch((err) => finish(reject, err));
-  });
+function preloadEntryAudio(entry) {
+  if (!entry?.phonetics) return;
+  preloadAudioUrl(entry.phonetics.us?.audio);
+  preloadAudioUrl(entry.phonetics.uk?.audio);
 }
 
-// A Gemini-supplied respelling like "MEER-ee MAHZ DOO..." is meant to be
-// READ, not spoken literally — the hyphens are syllable breaks, not
-// pauses, and a trailing "…" is just the popup preview getting
-// truncated, not part of the word. Strip both before handing it to any
-// speech engine, or it comes out sounding like several separate words
-// with an odd pause where the ellipsis was.
+async function playCachedAudioRecord(record, isStaleFn) {
+  if (isStaleFn?.()) return false;
+  const vol = getAppVolume() / 100;
+  if (record?.blobUrl) {
+    const audio = new Audio(record.blobUrl);
+    audio.volume = vol;
+    stopActivePlaybackAudio();
+    activePlaybackAudio = audio;
+    audio.addEventListener(
+      "ended",
+      () => {
+        if (activePlaybackAudio === audio) activePlaybackAudio = null;
+      },
+      { once: true }
+    );
+    await audio.play();
+    return true;
+  }
+  if (record?.audio) {
+    const audio = record.audio;
+    try {
+      audio.currentTime = 0;
+    } catch (err) {
+      // non-fatal
+    }
+    audio.volume = vol;
+    stopActivePlaybackAudio();
+    activePlaybackAudio = audio;
+    audio.addEventListener(
+      "ended",
+      () => {
+        if (activePlaybackAudio === audio) activePlaybackAudio = null;
+      },
+      { once: true }
+    );
+    await audio.play();
+    return true;
+  }
+  return false;
+}
+
+async function tryPlayAudio(url, isStaleFn) {
+  const normalized = normalizeAudioUrl(url);
+  if (!normalized || failedAudioUrls.has(normalized)) {
+    throw new Error("unavailable");
+  }
+
+  let record = audioClipCache.get(normalized);
+  if (!record) {
+    record = preloadAudioUrl(normalized);
+  }
+
+  if (record?.status === "ready") {
+    const played = await playCachedAudioRecord(record, isStaleFn);
+    if (played) return;
+  }
+
+  if (record?.status === "error") {
+    throw new Error("load error");
+  }
+
+  // Still loading: wait up to AUDIO_LOAD_TIMEOUT_MS so click response never hangs
+  if (record?.promise) {
+    let timedOut = false;
+    await Promise.race([
+      record.promise,
+      new Promise((resolve) =>
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, AUDIO_LOAD_TIMEOUT_MS)
+      ),
+    ]);
+    if (isStaleFn?.()) return;
+    if (!timedOut && record.status === "ready") {
+      const played = await playCachedAudioRecord(record, isStaleFn);
+      if (played) return;
+    }
+    throw new Error(timedOut ? "timed out" : "load error");
+  }
+
+  throw new Error("load error");
+}
+
 function cleanRespellingForSpeech(text) {
   if (!text) return "";
   return text
@@ -9974,62 +10356,33 @@ function cleanRespellingForSpeech(text) {
     .trim();
 }
 
-// Shared playback order for any word: (1) the accent-specific recorded
-// clip from the dictionary lookup, if we have one — most accurate for
-// US-vs-UK, when it exists; (2) a genuinely accent-matched system voice,
-// if this device has one — this is the only remaining option that can
-// actually sound different for "US" vs "UK" on the SAME word/text; (3)
-// Google Translate's real-time voice as a fallback for when no such
-// system voice is installed — it sounds more natural, but since it has
-// no accent parameter, clicking US and UK back-to-back on the same word
-// will sound identical through this option specifically; (4) the
-// browser's default-voice speech synthesis as the final fallback.
-//
-// IMPORTANT: whenever a real accent-matched voice is available (step 2),
-// it speaks the REAL WORD, not the Gemini respelling. A phonetic
-// respelling like "lai-luhk" is meant to be READ by a person, not fed
-// literally into a TTS engine — most engines mangle it (it isn't a real
-// word), which is why AI-sourced pronunciations used to sound worse than
-// the dictionary clips even when a proper en-GB/en-US voice was
-// installed. A native voice given the actual word and the correct
-// lang/accent produces a far more accurate result on its own — that's
-// exactly how Google's own pronunciation widget does it.
-//
-// The respelling only gets used as a last resort: Google Translate's
-// endpoint (step 3) and the browser's default voice (step 4) don't carry
-// any accent information, so without it "US" and "UK" would render
-// identically. `respellingText`, if supplied, is what's spoken there
-// instead, purely to make the two buttons sound different from each
-// other when nothing better is available.
-//
-// Clicking US then UK (or the same button twice) in quick succession
-// used to be able to leave TWO playback chains running at once — an
-// older click's dictionary-clip fetch could still be in flight (or
-// timing out) after a newer click had already started its own chain,
-// so the stale one would eventually fall through to a voice/TTS
-// fallback and speak *after* the new word had already played, which is
-// exactly the "delay" people notice when double-clicking or switching
-// accents fast. `pronunciationPlaybackToken` tags every call; a chain
-// that's no longer the latest one silently stops instead of continuing
-// down the fallback list.
 let pronunciationPlaybackToken = 0;
 
 async function playAudioChain(word, accent, dictionaryAudioUrl, respellingText = "") {
   const myToken = ++pronunciationPlaybackToken;
-  // A new click always wins immediately — stop whatever the previous
-  // click was doing (system-voice speech in particular can otherwise
-  // keep talking over/before the new word).
-  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  const isStale = () => myToken !== pronunciationPlaybackToken;
 
-  if (dictionaryAudioUrl) {
-    try {
-      await tryPlayAudio(dictionaryAudioUrl);
-      return;
-    } catch (err) {
-      if (myToken !== pronunciationPlaybackToken) return; // superseded by a newer click
-      console.warn(`${accent.toUpperCase()} dictionary clip failed (${err.message}) — trying next option.`, dictionaryAudioUrl);
+  // Immediately stop any previous audio or speech before starting the new word.
+  stopActivePlaybackAudio();
+  if ("speechSynthesis" in window) {
+    const synth = window.speechSynthesis;
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
     }
   }
+
+  const normalizedUrl = normalizeAudioUrl(dictionaryAudioUrl);
+  if (normalizedUrl && !failedAudioUrls.has(normalizedUrl)) {
+    try {
+      await tryPlayAudio(normalizedUrl, isStale);
+      return;
+    } catch (err) {
+      if (isStale()) return;
+      console.warn(`${accent.toUpperCase()} dictionary clip skipped (${err.message}) — using instant voice.`, normalizedUrl);
+    }
+  }
+
+  if (isStale()) return;
 
   const matchedVoice = pickVoice(accent);
   if (matchedVoice) {
@@ -10038,14 +10391,20 @@ async function playAudioChain(word, accent, dictionaryAudioUrl, respellingText =
   }
 
   const fallbackText = respellingText || word;
-  try {
-    await tryPlayAudio(googleTranslateTtsUrl(fallbackText));
+  // When Web Speech API is available, go straight to on-device speech synthesis
+  // at 0ms instead of blocking on Google Translate's remote TTS endpoint.
+  if ("speechSynthesis" in window) {
+    speakWithBrowserTTS(fallbackText, accent, null);
     return;
-  } catch (err) {
-    if (myToken !== pronunciationPlaybackToken) return; // superseded by a newer click
-    console.warn(`Google Translate voice failed (${err.message}) — falling back to on-device speech synthesis.`);
   }
-  speakWithBrowserTTS(fallbackText, accent);
+
+  try {
+    await tryPlayAudio(googleTranslateTtsUrl(fallbackText), isStale);
+  } catch (err) {
+    if (!isStale()) {
+      console.warn(`Audio playback unavailable (${err.message}).`);
+    }
+  }
 }
 
 function playPronunciation(entry, accent) {
@@ -10054,6 +10413,60 @@ function playPronunciation(entry, accent) {
   const respelling = phonetic?.source === "ai" ? cleanRespellingForSpeech(phonetic.text) : "";
   playAudioChain(entry.word, accent, audioUrl, respelling);
 }
+
+// Preload dictionary audio clips on pointer hover / keyboard focus so clips
+// are ready in memory before the click lands.
+function preloadPronunciationButtonTarget(el) {
+  if (!el) return;
+  if (el.id === "pron-us-btn") {
+    preloadAudioUrl(pendingPhonetics?.us?.audio);
+  } else if (el.id === "pron-uk-btn") {
+    preloadAudioUrl(pendingPhonetics?.uk?.audio);
+  } else if (el.id === "vaw-play-us-btn") {
+    preloadAudioUrl(getVawCurrentEntry()?.phonetics?.us?.audio);
+  } else if (el.id === "vaw-play-uk-btn") {
+    preloadAudioUrl(getVawCurrentEntry()?.phonetics?.uk?.audio);
+  } else if (
+    el.id === "pair-a-pron-us-btn" ||
+    el.id === "pair-a-pron-uk-btn" ||
+    el.id === "pair-b-pron-us-btn" ||
+    el.id === "pair-b-pron-uk-btn"
+  ) {
+    const side = el.id.includes("pair-a-") ? "a" : "b";
+    const accent = el.id.includes("-uk-") ? "uk" : "us";
+    preloadAudioUrl(pairPendingPhonetics?.[side]?.[accent]?.audio);
+  } else if (el.classList.contains("pair-speak-btn")) {
+    const pair = wordPairs.find((p) => p.id === el.dataset.pairId);
+    if (pair) {
+      const side = el.dataset.side;
+      const accent = el.dataset.accent;
+      const word = side === "a" ? pair.wordA : pair.wordB;
+      const storedPh = side === "a" ? pair.wordAPhonetics : pair.wordBPhonetics;
+      const regPh = findRegisterWordInfo(word)?.entry?.phonetics;
+      preloadAudioUrl(storedPh?.[accent]?.audio || regPh?.[accent]?.audio);
+    }
+  } else if (el.dataset.id && el.dataset.accent) {
+    const entry = entries.find((e) => e.id === el.dataset.id);
+    if (entry) preloadAudioUrl(entry.phonetics?.[el.dataset.accent]?.audio);
+  }
+}
+
+const PRON_BUTTON_SELECTOR =
+  ".speak-btn, .sent-speak-btn, .quiz-speak-btn, .difficult-entry-speak-btn, .reading-entry-speak-btn, .pair-speak-btn, #pron-us-btn, #pron-uk-btn, #vaw-play-us-btn, #vaw-play-uk-btn, #pair-a-pron-us-btn, #pair-a-pron-uk-btn, #pair-b-pron-us-btn, #pair-b-pron-uk-btn";
+
+document.addEventListener(
+  "pointerover",
+  (e) => {
+    const btn = e.target.closest ? e.target.closest(PRON_BUTTON_SELECTOR) : null;
+    if (btn) preloadPronunciationButtonTarget(btn);
+  },
+  { passive: true }
+);
+
+document.addEventListener("focusin", (e) => {
+  const btn = e.target.closest ? e.target.closest(PRON_BUTTON_SELECTOR) : null;
+  if (btn) preloadPronunciationButtonTarget(btn);
+});
 
 /* ---------------------------------------------------------------------
    FILTER / SEARCH DROPDOWNS
@@ -12247,6 +12660,13 @@ function renderVawContent() {
   vawPositionEl.textContent = list.length ? `${idx + 1} / ${list.length}` : "";
   setVawPronunciationText(vawUsTextEl, entry.phonetics?.us);
   setVawPronunciationText(vawUkTextEl, entry.phonetics?.uk);
+  // Preload current and neighboring Audio Window entries so mapped shortcuts
+  // fire with 0ms latency even when cycling rapidly.
+  preloadEntryAudio(entry);
+  if (list.length > 1 && idx !== -1) {
+    preloadEntryAudio(list[(idx + 1) % list.length]);
+    preloadEntryAudio(list[(idx - 1 + list.length) % list.length]);
+  }
 
   const { definitions } = getFilteredData(entry);
   vawDefinitionsEl.innerHTML = definitions.length
@@ -15130,6 +15550,7 @@ function renderQuizStage() {
   }
 
   normalizeEntryEnhancements(entry);
+  preloadEntryAudio(entry);
   const { definitions } = getFilteredData(entry);
   const hasUS = !!entry.phonetics?.us;
   const hasUK = !!entry.phonetics?.uk;
