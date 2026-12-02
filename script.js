@@ -9366,6 +9366,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.isComposing) return;
   if (!editModal.classList.contains("hidden")) return; // edit modal has its own Save button
   if (!topageConfirmModal.classList.contains("hidden")) return; // confirm modal has its own Enter/Escape handling
+  const customSetsModalEl = document.getElementById("custom-sets-modal");
+  if (customSetsModalEl && !customSetsModalEl.classList.contains("hidden")) return;
   const target = e.target;
   const hasOwnHandler =
     target === wordInput ||
@@ -9667,6 +9669,10 @@ function addEntryFromForm() {
   saveEntries();
   saveLastBookPage(bookTitle, formatPageRangeText(pageRange.pageStart, pageRange.pageEnd));
 
+  if (typeof assignEntryToSelectedTargetSet === "function") {
+    assignEntryToSelectedTargetSet(entry.id);
+  }
+
   // 🎧 The entry is always saved normally regardless of the mark below —
   // this only additionally drops it into the Audio Window's curated
   // list when the word was double-selected while composing it, and only
@@ -9693,6 +9699,7 @@ function addEntryFromForm() {
   refreshBookDatalist();
   renderTable();
   refreshEnhancementViews?.();
+  if (typeof refreshAllCustomSetsUI === "function") refreshAllCustomSetsUI();
   wordInput.focus();
 }
 
@@ -9824,12 +9831,16 @@ function deleteEntry(id) {
   if (!confirm(`Delete "${entry.word}" from your register?`)) return;
 
   entries = entries.filter((e) => e.id !== id);
+  if (typeof pruneItemFromCustomSets === "function") {
+    pruneItemFromCustomSets("entry", id);
+  }
   saveEntries();
   removeVawSavedWordId(id);
   refreshBookFilterOptions();
   refreshBookDatalist();
   renderTable();
   refreshEnhancementViews?.();
+  if (typeof refreshAllCustomSetsUI === "function") refreshAllCustomSetsUI();
 }
 
 function openEditModal(id) {
@@ -11035,12 +11046,16 @@ deleteAllBtn.addEventListener("click", () => {
   }
 
   entries = [];
+  if (typeof pruneAllEntriesFromCustomSets === "function") {
+    pruneAllEntriesFromCustomSets();
+  }
   saveEntries();
   clearVawSavedWords();
   refreshBookFilterOptions();
   refreshBookDatalist();
   renderTable();
   refreshEnhancementViews?.();
+  if (typeof refreshAllCustomSetsUI === "function") refreshAllCustomSetsUI();
   alert("Your register has been cleared.");
 });
 
@@ -11416,15 +11431,25 @@ function getFilteredEntries() {
         .toLowerCase();
       if (!haystack.includes(searchQuery)) return false;
     }
+    if (
+      typeof getSetsMode === "function" &&
+      getSetsMode() &&
+      typeof itemMatchesSetFilter === "function" &&
+      !itemMatchesSetFilter("words", "entry", e.id, activeSectionSetFilter.words)
+    ) {
+      return false;
+    }
     return true;
   });
 }
 
-// True when Book / Page / Search actually narrow the register down —
+// True when Book / Page / Search / Set Filter actually narrow the register down —
 // used by renderTable() to decide whether the "Show entries" toggle is
 // allowed to suppress the table (it never suppresses filtered results).
 function hasActiveFilters() {
-  return Boolean(bookFilter.value || pageFilter.value.trim() || searchInput.value.trim());
+  const hasWordSetFilter =
+    typeof getSetsMode === "function" && getSetsMode() && Boolean(activeSectionSetFilter?.words);
+  return Boolean(bookFilter.value || pageFilter.value.trim() || searchInput.value.trim() || hasWordSetFilter);
 }
 
 function renderTable() {
@@ -11633,16 +11658,27 @@ function renderRowCells(entry, includeBookColumn) {
       ? renderDifficultOwlButtonHtml("entry", entry.id, Boolean(entry.isDifficult))
       : "";
 
+  const wordSetsStripHtml =
+    typeof getSetsMode === "function" && getSetsMode() && typeof renderItemSetsStripHtml === "function"
+      ? renderItemSetsStripHtml("words", "entry", entry.id)
+      : "";
+
+  const bulkCheckHtml =
+    typeof renderBulkSelectCheckboxHtml === "function"
+      ? renderBulkSelectCheckboxHtml("words", "entry", entry.id)
+      : "";
+
   return `
     <td data-label="Word">
       <div class="word-cell${focusActive ? " word-focus-clickable" : ""}${isRevealed ? " word-is-revealed" : ""}${isLighting ? " word-reveal-lighting" : ""}" data-id="${entry.id}"${focusActive ? ' title="Click word to reveal or hide definition &amp; sentences"' : ""}>
-        <span class="word-text">${escapeHtml(entry.word)}</span>${focusActive ? `<span class="word-focus-cue">${isRevealed ? "Shown" : "Reveal"}</span>` : ""}${difficultBtnHtml}
+        ${bulkCheckHtml}<span class="word-text">${escapeHtml(entry.word)}</span>${focusActive ? `<span class="word-focus-cue">${isRevealed ? "Shown" : "Reveal"}</span>` : ""}${difficultBtnHtml}
       </div>
       ${phoneticLine ? `<div class="phonetic-line">${phoneticLine}</div>` : ""}
       <div class="pronounce-btns">
         <button class="icon-btn speak-btn" data-id="${entry.id}" data-accent="us" title="American pronunciation">US 🔊</button>
         <button class="icon-btn speak-btn" data-id="${entry.id}" data-accent="uk" title="British pronunciation">UK 🔊</button>
       </div>
+      ${wordSetsStripHtml}
     </td>
     ${renderImageCell(entry)}
     ${
@@ -11699,7 +11735,10 @@ function renderFlatTable(list) {
   // ordering used for JSON/PDF export, kept consistent everywhere entries
   // are displayed.
   const sorted = list.slice().sort(compareEntriesForExport);
-  const rowHtmlList = sorted.map((entry) => `<tr data-id="${entry.id}">${renderRowCells(entry, true)}</tr>`);
+  const rowHtmlList = sorted.map((entry) => {
+    const bulkCls = typeof getBulkSelectItemClass === "function" ? getBulkSelectItemClass("words", "entry", entry.id, "row") : "";
+    return `<tr class="${bulkCls}" data-id="${entry.id}" data-select-kind="entry" data-select-id="${entry.id}">${renderRowCells(entry, true)}</tr>`;
+  });
 
   tableContainer.innerHTML = `
     <table>
@@ -11735,7 +11774,8 @@ function renderGroupedByPage(list) {
     rowHtmlList.push(`<tr class="page-group-row"><td colspan="4">${formatPageLabel(pageStart, pageEnd)}</td></tr>`);
     const wordsOnPage = pageEntries.sort((a, b) => (a.seq ?? a.timestamp) - (b.seq ?? b.timestamp));
     wordsOnPage.forEach((entry) => {
-      rowHtmlList.push(`<tr data-id="${entry.id}">${renderRowCells(entry, false)}</tr>`);
+      const bulkCls = typeof getBulkSelectItemClass === "function" ? getBulkSelectItemClass("words", "entry", entry.id, "row") : "";
+      rowHtmlList.push(`<tr class="${bulkCls}" data-id="${entry.id}" data-select-kind="entry" data-select-id="${entry.id}">${renderRowCells(entry, false)}</tr>`);
     });
   });
 
@@ -11770,10 +11810,23 @@ function attachRowListeners() {}
 // which renderRowCells()/renderImageCell() already write.
 function bindTableRowDelegation() {
   tableContainer.addEventListener("click", (e) => {
+    const assignSetBtn = e.target.closest(".item-set-assign-btn");
+    if (assignSetBtn) {
+      e.stopPropagation();
+      openAssignItemToSetModal(
+        assignSetBtn.dataset.setSection || "words",
+        assignSetBtn.dataset.itemKind || "entry",
+        assignSetBtn.dataset.itemId || ""
+      );
+      return;
+    }
     const owlBtn = e.target.closest(".difficult-owl-btn");
     if (owlBtn) {
       e.stopPropagation();
       toggleDifficultState(owlBtn.dataset.difficultKind || "entry", owlBtn.dataset.id, owlBtn);
+      return;
+    }
+    if (typeof handleBulkSelectionClick === "function" && handleBulkSelectionClick("words", e)) {
       return;
     }
     const speakBtn = e.target.closest(".speak-btn");
@@ -11902,6 +11955,7 @@ async function init() {
   bindTablePagerDelegation();
   initVocabEnhancements();
   renderTable();
+  if (typeof refreshAllCustomSetsUI === "function") refreshAllCustomSetsUI();
   initCustomizeLayout();
   initFetchLimitsUI();
   wordInput.focus();
@@ -15201,6 +15255,12 @@ function switchAppSection(section) {
       renderReadingSection();
     }
   }
+  if (typeof isBulkSetSelectActiveFor === "function" && bulkSetSelectState.active && bulkSetSelectState.section !== section) {
+    exitBulkSetSelectMode({ rerender: false });
+  }
+  if (typeof refreshAllCustomSetsUI === "function") {
+    refreshAllCustomSetsUI();
+  }
 }
 
 function refreshEnhancementBookFilters() {
@@ -16303,12 +16363,1055 @@ const PAIR_SHARED_TINT_KEY = "litVocabPairSharedDefTint";
 const PAIR_SHARED_BORDER_KEY = "litVocabPairSharedDefBorder";
 const DIFFICULT_WORDS_MODE_KEY = "litVocabDifficultWordsMode";
 const PAIR_ALLOW_SINGLE_WORD_KEY = "litVocabPairAllowSingleWord";
+const SETS_MODE_KEY = "litVocabSetsMode";
+const CUSTOM_SETS_STORAGE_KEY = "litVocabCustomSets";
 
 function getDifficultWordsMode() {
   try {
     return localStorage.getItem(DIFFICULT_WORDS_MODE_KEY) === "true";
   } catch (err) {
     return false;
+  }
+}
+
+function getSetsMode() {
+  try {
+    return localStorage.getItem(SETS_MODE_KEY) === "true";
+  } catch (err) {
+    return false;
+  }
+}
+
+// =====================================================================
+// CUSTOM SETS SYSTEM (Separate sets for Words, GRE Pairs, and Difficult)
+// =====================================================================
+const CUSTOM_SET_SECTIONS = ["words", "pairs", "difficult"];
+const CUSTOM_SET_SECTION_META = {
+  words: { label: "Words", icon: "📖" },
+  pairs: { label: "GRE Pairs", icon: "⚖️" },
+  difficult: { label: "Difficult", icon: "🦉" },
+};
+
+const activeSectionSetFilter = {
+  words: "",
+  pairs: "",
+  difficult: "",
+};
+
+let readingSourceFilter = "all";
+let currentReadingPage = 1;
+const READING_PAGE_SIZE = 60;
+const readingRevealedPairIds = new Set();
+const readingLightingPairIds = new Set();
+const readingJustRevealedPairIds = new Set();
+
+const readingSetFilters = {
+  words: "",
+  pairs: "",
+  difficult: "",
+};
+
+function createEmptyCustomSetsStore() {
+  return {
+    words: [],
+    pairs: [],
+    difficult: [],
+  };
+}
+
+function normalizeCustomSetRecord(raw, section) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return null;
+  const now = Date.now();
+  const base = {
+    id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : generateId(),
+    name: name.slice(0, 80),
+    createdAt: Number(raw.createdAt) || now,
+    updatedAt: Number(raw.updatedAt) || Number(raw.createdAt) || now,
+  };
+  if (section === "difficult") {
+    const rawItems = Array.isArray(raw.items) ? raw.items : [];
+    const seen = new Set();
+    const items = [];
+    rawItems.forEach((it) => {
+      if (!it || typeof it !== "object") return;
+      const kind = it.kind === "pair" ? "pair" : it.kind === "entry" ? "entry" : "";
+      const id = typeof it.id === "string" ? it.id.trim() : "";
+      if (!kind || !id) return;
+      const key = `${kind}:${id}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push({ kind, id });
+    });
+    return { ...base, items };
+  }
+  const rawIds = Array.isArray(raw.itemIds) ? raw.itemIds : [];
+  const seenIds = new Set();
+  const itemIds = [];
+  rawIds.forEach((id) => {
+    if (typeof id !== "string") return;
+    const trimmed = id.trim();
+    if (!trimmed || seenIds.has(trimmed)) return;
+    seenIds.add(trimmed);
+    itemIds.push(trimmed);
+  });
+  return { ...base, itemIds };
+}
+
+function loadCustomSetsStore() {
+  try {
+    const raw = localStorage.getItem(CUSTOM_SETS_STORAGE_KEY);
+    if (!raw) return createEmptyCustomSetsStore();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return createEmptyCustomSetsStore();
+    const store = createEmptyCustomSetsStore();
+    CUSTOM_SET_SECTIONS.forEach((section) => {
+      const arr = Array.isArray(parsed[section]) ? parsed[section] : [];
+      store[section] = arr.map((r) => normalizeCustomSetRecord(r, section)).filter(Boolean);
+    });
+    return store;
+  } catch (err) {
+    console.warn("Could not load custom sets:", err);
+    return createEmptyCustomSetsStore();
+  }
+}
+
+let customSetsStore = loadCustomSetsStore();
+
+function saveCustomSetsStore() {
+  try {
+    localStorage.setItem(CUSTOM_SETS_STORAGE_KEY, JSON.stringify(customSetsStore));
+  } catch (err) {
+    console.warn("Could not save custom sets:", err);
+  }
+}
+
+function getSectionSets(section) {
+  if (!CUSTOM_SET_SECTIONS.includes(section)) return [];
+  return Array.isArray(customSetsStore[section]) ? customSetsStore[section] : [];
+}
+
+function isValidSectionMember(section, kind, itemId) {
+  if (!itemId) return false;
+  if (section === "words") {
+    return entries.some((e) => e.id === itemId);
+  }
+  if (section === "pairs") {
+    return wordPairs.some((p) => p.id === itemId);
+  }
+  if (section === "difficult") {
+    if (kind === "pair") return wordPairs.some((p) => p.id === itemId && Boolean(p.isDifficult));
+    return entries.some((e) => e.id === itemId && Boolean(e.isDifficult));
+  }
+  return false;
+}
+
+function getSetMemberCount(section, setObj) {
+  if (!setObj) return 0;
+  if (section === "difficult") {
+    return (setObj.items || []).filter((it) => isValidSectionMember("difficult", it.kind, it.id)).length;
+  }
+  return (setObj.itemIds || []).filter((id) => isValidSectionMember(section, section === "pairs" ? "pair" : "entry", id)).length;
+}
+
+function setContainsItem(section, setObj, kind, itemId) {
+  if (!setObj || !itemId) return false;
+  if (section === "difficult") {
+    return (setObj.items || []).some((it) => it.kind === kind && it.id === itemId);
+  }
+  return (setObj.itemIds || []).includes(itemId);
+}
+
+function getItemSetsForSection(section, kind, itemId) {
+  return getSectionSets(section).filter((s) => setContainsItem(section, s, kind, itemId));
+}
+
+function getUnassignedCountForSection(section) {
+  const sets = getSectionSets(section);
+  if (section === "words") {
+    return entries.filter((e) => !sets.some((s) => (s.itemIds || []).includes(e.id))).length;
+  }
+  if (section === "pairs") {
+    return wordPairs.filter((p) => !sets.some((s) => (s.itemIds || []).includes(p.id))).length;
+  }
+  if (section === "difficult") {
+    const diffEntriesCount = entries.filter(
+      (e) => Boolean(e.isDifficult) && !sets.some((s) => (s.items || []).some((it) => it.kind === "entry" && it.id === e.id))
+    ).length;
+    const diffPairsCount = wordPairs.filter(
+      (p) => Boolean(p.isDifficult) && !sets.some((s) => (s.items || []).some((it) => it.kind === "pair" && it.id === p.id))
+    ).length;
+    return diffEntriesCount + diffPairsCount;
+  }
+  return 0;
+}
+
+function itemMatchesSetFilter(section, kind, itemId, filterValue) {
+  if (!filterValue) return true;
+  const sets = getSectionSets(section);
+  if (filterValue === "__unassigned__") {
+    return !sets.some((s) => setContainsItem(section, s, kind, itemId));
+  }
+  const targetSet = sets.find((s) => s.id === filterValue);
+  if (!targetSet) return true;
+  return setContainsItem(section, targetSet, kind, itemId);
+}
+
+function createSectionSet(section, rawName) {
+  if (!CUSTOM_SET_SECTIONS.includes(section)) return { ok: false, error: "Invalid section." };
+  const name = typeof rawName === "string" ? rawName.trim().slice(0, 80) : "";
+  if (!name) return { ok: false, error: "Please enter a set name." };
+  const duplicate = getSectionSets(section).some((s) => s.name.toLowerCase() === name.toLowerCase());
+  if (duplicate) return { ok: false, error: `"${name}" already exists in ${CUSTOM_SET_SECTION_META[section].label}.` };
+  const now = Date.now();
+  const created =
+    section === "difficult"
+      ? { id: generateId(), name, createdAt: now, updatedAt: now, items: [] }
+      : { id: generateId(), name, createdAt: now, updatedAt: now, itemIds: [] };
+  customSetsStore[section].push(created);
+  saveCustomSetsStore();
+  return { ok: true, set: created };
+}
+
+function renameSectionSet(section, setId, rawName) {
+  if (!CUSTOM_SET_SECTIONS.includes(section)) return { ok: false, error: "Invalid section." };
+  const target = getSectionSets(section).find((s) => s.id === setId);
+  if (!target) return { ok: false, error: "Set not found." };
+  const name = typeof rawName === "string" ? rawName.trim().slice(0, 80) : "";
+  if (!name) return { ok: false, error: "Set name cannot be empty." };
+  const duplicate = getSectionSets(section).some(
+    (s) => s.id !== setId && s.name.toLowerCase() === name.toLowerCase()
+  );
+  if (duplicate) return { ok: false, error: `"${name}" already exists in ${CUSTOM_SET_SECTION_META[section].label}.` };
+  target.name = name;
+  target.updatedAt = Date.now();
+  saveCustomSetsStore();
+  return { ok: true, set: target };
+}
+
+function deleteSectionSet(section, setId) {
+  if (!CUSTOM_SET_SECTIONS.includes(section)) return false;
+  const before = getSectionSets(section).length;
+  customSetsStore[section] = getSectionSets(section).filter((s) => s.id !== setId);
+  if (activeSectionSetFilter[section] === setId) activeSectionSetFilter[section] = "";
+  if (readingSetFilters[section] === setId) readingSetFilters[section] = "";
+  if (customSetsStore[section].length !== before) {
+    saveCustomSetsStore();
+    return true;
+  }
+  return false;
+}
+
+function setItemMembership(section, setId, kind, itemId, shouldInclude) {
+  if (!CUSTOM_SET_SECTIONS.includes(section) || !setId || !itemId) return false;
+  const target = getSectionSets(section).find((s) => s.id === setId);
+  if (!target) return false;
+  if (section === "difficult") {
+    target.items = Array.isArray(target.items) ? target.items : [];
+    const exists = target.items.some((it) => it.kind === kind && it.id === itemId);
+    if (shouldInclude && !exists) {
+      target.items.push({ kind, id: itemId });
+      target.updatedAt = Date.now();
+    } else if (!shouldInclude && exists) {
+      target.items = target.items.filter((it) => !(it.kind === kind && it.id === itemId));
+      target.updatedAt = Date.now();
+    }
+  } else {
+    target.itemIds = Array.isArray(target.itemIds) ? target.itemIds : [];
+    const exists = target.itemIds.includes(itemId);
+    if (shouldInclude && !exists) {
+      target.itemIds.push(itemId);
+      target.updatedAt = Date.now();
+    } else if (!shouldInclude && exists) {
+      target.itemIds = target.itemIds.filter((id) => id !== itemId);
+      target.updatedAt = Date.now();
+    }
+  }
+  saveCustomSetsStore();
+  return true;
+}
+
+function pruneItemFromCustomSets(kind, itemId) {
+  if (!itemId) return;
+  let changed = false;
+  if (kind === "entry") {
+    customSetsStore.words.forEach((s) => {
+      const next = (s.itemIds || []).filter((id) => id !== itemId);
+      if (next.length !== (s.itemIds || []).length) {
+        s.itemIds = next;
+        changed = true;
+      }
+    });
+  } else if (kind === "pair") {
+    customSetsStore.pairs.forEach((s) => {
+      const next = (s.itemIds || []).filter((id) => id !== itemId);
+      if (next.length !== (s.itemIds || []).length) {
+        s.itemIds = next;
+        changed = true;
+      }
+    });
+  }
+  customSetsStore.difficult.forEach((s) => {
+    const next = (s.items || []).filter((it) => !(it.kind === kind && it.id === itemId));
+    if (next.length !== (s.items || []).length) {
+      s.items = next;
+      changed = true;
+    }
+  });
+  if (changed) saveCustomSetsStore();
+}
+
+function pruneAllEntriesFromCustomSets() {
+  let changed = false;
+  customSetsStore.words.forEach((s) => {
+    if ((s.itemIds || []).length > 0) {
+      s.itemIds = [];
+      changed = true;
+    }
+  });
+  customSetsStore.difficult.forEach((s) => {
+    const next = (s.items || []).filter((it) => it.kind !== "entry");
+    if (next.length !== (s.items || []).length) {
+      s.items = next;
+      changed = true;
+    }
+  });
+  if (changed) saveCustomSetsStore();
+}
+
+function assignEntryToSelectedTargetSet(entryId) {
+  if (!getSetsMode() || !entryId) return;
+  const sel = document.getElementById("entry-target-set-select");
+  const setId = sel?.value || "";
+  if (setId) {
+    setItemMembership("words", setId, "entry", entryId, true);
+  }
+}
+
+function assignPairToSelectedTargetSet(pairId) {
+  if (!getSetsMode() || !pairId) return;
+  const sel = document.getElementById("pair-target-set-select");
+  const setId = sel?.value || "";
+  if (setId) {
+    setItemMembership("pairs", setId, "pair", pairId, true);
+  }
+}
+
+function getSetToneIndex(setObj) {
+  const key = String(setObj?.name || setObj?.id || "");
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return hash % 6;
+}
+
+function getSetToneClass(setObj) {
+  return `set-tone-${getSetToneIndex(setObj)}`;
+}
+
+function renderCuteSetSvg(setObj) {
+  const toneCls = getSetToneClass(setObj);
+  const name = String(setObj?.name || "").toLowerCase();
+
+  if (/\b(week|wk|day|month|term|sprint)\b/i.test(name)) {
+    return `<svg class="cute-set-svg ${toneCls}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="3.5" y="4.5" width="17" height="16.5" rx="4.2" fill="#ffffff" stroke="var(--set-spine, #3b82f6)" stroke-width="1.5"/>
+      <path d="M4.2 8.7C4.2 6.38 6.08 4.5 8.4 4.5h7.2c2.32 0 4.2 1.88 4.2 4.2v1.6H4.2V8.7Z" fill="var(--set-cover, #60a5fa)"/>
+      <rect x="7.4" y="2.2" width="2.4" height="4.2" rx="1.2" fill="var(--set-ribbon, #fbbf24)" stroke="#ffffff" stroke-width="0.6"/>
+      <rect x="14.2" y="2.2" width="2.4" height="4.2" rx="1.2" fill="var(--set-ribbon, #fbbf24)" stroke="#ffffff" stroke-width="0.6"/>
+      <circle cx="9.6" cy="14.2" r="1.2" fill="#1e293b"/>
+      <circle cx="14.4" cy="14.2" r="1.2" fill="#1e293b"/>
+      <circle cx="9.2" cy="13.75" r="0.38" fill="#ffffff"/>
+      <circle cx="14" cy="13.75" r="0.38" fill="#ffffff"/>
+      <ellipse cx="7.4" cy="15.8" rx="1.15" ry="0.7" fill="#fda4af" opacity="0.85"/>
+      <ellipse cx="16.6" cy="15.8" rx="1.15" ry="0.7" fill="#fda4af" opacity="0.85"/>
+      <path d="M10.7 15.85q1.3 1.25 2.6 0" stroke="#1e293b" stroke-width="1.3" stroke-linecap="round"/>
+      <path d="M19.4 2.4l.45 1.15 1.15.45-1.15.45-.45 1.15-.45-1.15-1.15-.45 1.15-.45.45-1.15Z" fill="var(--set-ribbon, #fbbf24)"/>
+    </svg>`;
+  }
+
+  if (/\b(chap|ch\.?\s*\d|unit|lesson|book|part|module)\b/i.test(name)) {
+    return `<svg class="cute-set-svg ${toneCls}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M14.2 1.8h3.7v5.7l-1.85-1.35L14.2 7.5V1.8Z" fill="var(--set-ribbon, #fbbf24)" stroke="#ffffff" stroke-width="0.6" stroke-linejoin="round"/>
+      <rect x="4.5" y="3.8" width="14.8" height="17.2" rx="3.4" fill="var(--set-cover, #60a5fa)" stroke="var(--set-spine, #3b82f6)" stroke-width="1.4"/>
+      <path d="M7.9 3.8v17.2H7.8a3.3 3.3 0 0 1-3.3-3.3V7.1a3.3 3.3 0 0 1 3.3-3.3h.1Z" fill="var(--set-spine, #3b82f6)"/>
+      <rect x="9.3" y="7.4" width="8.3" height="10.4" rx="2.4" fill="#fffdf9" opacity="0.96"/>
+      <circle cx="11.6" cy="11.8" r="1.05" fill="#1e293b"/>
+      <circle cx="15.3" cy="11.8" r="1.05" fill="#1e293b"/>
+      <circle cx="11.25" cy="11.4" r="0.34" fill="#ffffff"/>
+      <circle cx="14.95" cy="11.4" r="0.34" fill="#ffffff"/>
+      <ellipse cx="10.2" cy="13.25" rx="0.95" ry="0.6" fill="#fda4af" opacity="0.85"/>
+      <ellipse cx="16.7" cy="13.25" rx="0.95" ry="0.6" fill="#fda4af" opacity="0.85"/>
+      <path d="M12.4 13.45q1.05 1.1 2.1 0" stroke="#1e293b" stroke-width="1.2" stroke-linecap="round"/>
+    </svg>`;
+  }
+
+  return `<svg class="cute-set-svg ${toneCls}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path d="M5.6 5.2A3.2 3.2 0 0 1 8.8 2h6.4a3.2 3.2 0 0 1 3.2 3.2v15.2c0 .95-1.08 1.5-1.85.94L12 18.05l-4.55 3.29c-.77.56-1.85.01-1.85-.94V5.2Z" fill="var(--set-cover, #60a5fa)" stroke="var(--set-spine, #3b82f6)" stroke-width="1.4"/>
+    <rect x="7.7" y="5.6" width="8.6" height="9.2" rx="2.8" fill="#fffdf9" opacity="0.96"/>
+    <circle cx="12" cy="3.9" r="1.35" fill="var(--set-ribbon, #fbbf24)"/>
+    <circle cx="10.25" cy="9.6" r="1.05" fill="#1e293b"/>
+    <circle cx="13.75" cy="9.6" r="1.05" fill="#1e293b"/>
+    <circle cx="9.9" cy="9.2" r="0.34" fill="#ffffff"/>
+    <circle cx="13.4" cy="9.2" r="0.34" fill="#ffffff"/>
+    <ellipse cx="8.9" cy="11.1" rx="0.9" ry="0.58" fill="#fda4af" opacity="0.85"/>
+    <ellipse cx="15.1" cy="11.1" rx="0.9" ry="0.58" fill="#fda4af" opacity="0.85"/>
+    <path d="M10.95 11.35q1.05 1.05 2.1 0" stroke="#1e293b" stroke-width="1.2" stroke-linecap="round"/>
+  </svg>`;
+}
+
+function renderCuteSetActionSvg(hasAssigned) {
+  if (hasAssigned) {
+    return `<svg class="cute-set-action-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M5 4.8A2.8 2.8 0 0 1 7.8 2h5.9a2.8 2.8 0 0 1 2.8 2.8v14.8c0 .88-.98 1.38-1.7.87l-4.05-2.92-4.05 2.92C6 21 5 20.5 5 19.6V4.8Z" fill="#dbeafe" stroke="#2563a8" stroke-width="1.5"/>
+      <path d="M16.2 12.6l3.9-3.9a1.4 1.4 0 0 1 2 2l-3.9 3.9-2.7.7.7-2.7Z" fill="#fbbf24" stroke="#92400e" stroke-width="1.25" stroke-linejoin="round"/>
+      <path d="M8.8 7.6h3.8" stroke="#2563a8" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M8.8 10.6h2.6" stroke="#60a5fa" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>`;
+  }
+  return `<svg class="cute-set-action-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path d="M5.5 4.8A2.8 2.8 0 0 1 8.3 2h5.4a2.8 2.8 0 0 1 2.8 2.8v14.8c0 .88-.98 1.38-1.7.87L11 17.7l-3.8 2.77c-.72.51-1.7.01-1.7-.87V4.8Z" fill="#e0f2fe" stroke="#2563a8" stroke-width="1.5"/>
+    <circle cx="17.5" cy="16.5" r="4.8" fill="#34d399" stroke="#ffffff" stroke-width="1.3"/>
+    <path d="M17.5 14.3v4.4M15.3 16.5h4.4" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round"/>
+  </svg>`;
+}
+
+const CUTE_SELECT_ITEMS_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="3.5" y="4" width="17" height="16" rx="4" fill="#eff6ff" stroke="currentColor" stroke-width="1.7"/>
+  <path d="M8 12.2l2.6 2.6L16.2 9.2" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
+
+const CUTE_MANAGE_SETS_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <path d="M6.5 4.5A2.5 2.5 0 0 1 9 2h6a2.5 2.5 0 0 1 2.5 2.5v14.8l-5.5-3.8-5.5 3.8V4.5Z" fill="#fef3c7" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M12 6.8v4.4M9.8 9h4.4" stroke="#d97706" stroke-width="1.8" stroke-linecap="round"/>
+</svg>`;
+
+function renderItemSetsStripHtml(section, kind, itemId, { readOnly = false } = {}) {
+  if (!getSetsMode()) return "";
+  const assigned = getItemSetsForSection(section, kind, itemId);
+  if (readOnly && assigned.length === 0) return "";
+  const pillsHtml = assigned
+    .map(
+      (s) =>
+        `<span class="item-set-pill ${getSetToneClass(s)}" title="${escapeHtml(CUSTOM_SET_SECTION_META[section].label)} Set: ${escapeHtml(s.name)}">${renderCuteSetSvg(s)}<span class="item-set-pill-text">${escapeHtml(s.name)}</span></span>`
+    )
+    .join("");
+  const assignBtnHtml = readOnly
+    ? ""
+    : `<button type="button" class="item-set-assign-btn" data-set-section="${escapeHtml(section)}" data-item-kind="${escapeHtml(kind)}" data-item-id="${escapeHtml(itemId)}" title="Assign to ${escapeHtml(CUSTOM_SET_SECTION_META[section].label)} sets">${renderCuteSetActionSvg(assigned.length > 0)}<span>${assigned.length ? "Sets" : "Add Set"}</span></button>`;
+  return `<div class="item-sets-strip">${pillsHtml}${assignBtnHtml}</div>`;
+}
+
+function renderSectionSetsBar(section, containerEl) {
+  if (!containerEl) return;
+  if (!getSetsMode()) {
+    containerEl.innerHTML = "";
+    containerEl.classList.add("hidden");
+    return;
+  }
+  containerEl.classList.remove("hidden");
+  const meta = CUSTOM_SET_SECTION_META[section];
+  const sets = getSectionSets(section);
+  const activeVal = activeSectionSetFilter[section] || "";
+  if (activeVal && activeVal !== "__unassigned__" && !sets.some((s) => s.id === activeVal)) {
+    activeSectionSetFilter[section] = "";
+  }
+  const currentFilter = activeSectionSetFilter[section] || "";
+  const unassignedCount = getUnassignedCountForSection(section);
+
+  const chipsHtml = [
+    `<button type="button" class="pair-filter-chip set-filter-chip${currentFilter === "" ? " active" : ""}" data-set-section="${section}" data-set-filter="">All</button>`,
+    ...sets.map((s) => {
+      const cnt = getSetMemberCount(section, s);
+      return `<button type="button" class="pair-filter-chip set-filter-chip${currentFilter === s.id ? " active" : ""}" data-set-section="${section}" data-set-filter="${escapeHtml(s.id)}">${renderCuteSetSvg(s)}<span>${escapeHtml(s.name)}</span> <span class="set-chip-count">(${cnt})</span></button>`;
+    }),
+    sets.length > 0
+      ? `<button type="button" class="pair-filter-chip set-filter-chip${currentFilter === "__unassigned__" ? " active" : ""}" data-set-section="${section}" data-set-filter="__unassigned__">Unassigned <span class="set-chip-count">(${unassignedCount})</span></button>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
+
+  const isSelectingHere = typeof isBulkSetSelectActiveFor === "function" && isBulkSetSelectActiveFor(section);
+
+  containerEl.innerHTML = `
+    <span class="sets-bar-label">${meta.icon} ${escapeHtml(meta.label)} Sets:</span>
+    <div class="sets-chips-row">${chipsHtml}</div>
+    <div class="sets-bar-actions">
+      <button type="button" class="btn btn-secondary btn-small sets-select-mode-btn sets-bar-btn-icon${isSelectingHere ? " is-active" : ""}" data-set-section="${section}" aria-pressed="${isSelectingHere ? "true" : "false"}">${CUTE_SELECT_ITEMS_SVG}<span>${isSelectingHere ? "Selecting (Done)" : "Select Items for Set"}</span></button>
+      <button type="button" class="btn btn-secondary btn-small sets-open-manage-btn sets-bar-btn-icon" data-set-section="${section}">${CUTE_MANAGE_SETS_SVG}<span>New / Manage Sets</span></button>
+    </div>
+  `;
+}
+
+function renderReadingSetsBar() {
+  const barEl = document.getElementById("reading-sets-bar");
+  if (!barEl) return;
+  if (!getSetsMode()) {
+    barEl.innerHTML = "";
+    barEl.classList.add("hidden");
+    return;
+  }
+  barEl.classList.remove("hidden");
+
+  const renderSectionRow = (section, { includeAllChip = true, rowSourceLabel = null } = {}) => {
+    const meta = CUSTOM_SET_SECTION_META[section];
+    const sets = getSectionSets(section);
+    const activeVal = readingSetFilters[section] || "";
+    if (activeVal && activeVal !== "__unassigned__" && !sets.some((s) => s.id === activeVal)) {
+      readingSetFilters[section] = "";
+    }
+    const curr = readingSourceFilter === section ? readingSetFilters[section] || "" : "";
+    const unassignedCount = getUnassignedCountForSection(section);
+
+    const chips = [];
+    if (includeAllChip) {
+      chips.push(
+        `<button type="button" class="pair-filter-chip set-filter-chip${curr === "" ? " active" : ""}" data-reading-set-section="${section}" data-reading-set-filter="">All ${escapeHtml(meta.label)}</button>`
+      );
+    }
+    sets.forEach((s) => {
+      const cnt = getSetMemberCount(section, s);
+      chips.push(
+        `<button type="button" class="pair-filter-chip set-filter-chip${curr === s.id ? " active" : ""}" data-reading-set-section="${section}" data-reading-set-filter="${escapeHtml(s.id)}">${renderCuteSetSvg(s)}<span>${escapeHtml(s.name)}</span> <span class="set-chip-count">(${cnt})</span></button>`
+      );
+    });
+    if (sets.length > 0) {
+      chips.push(
+        `<button type="button" class="pair-filter-chip set-filter-chip${curr === "__unassigned__" ? " active" : ""}" data-reading-set-section="${section}" data-reading-set-filter="__unassigned__">Unassigned <span class="set-chip-count">(${unassignedCount})</span></button>`
+      );
+    } else {
+      chips.push(`<span class="storage-sync-hint" style="margin:0;">No ${escapeHtml(meta.label)} sets yet</span>`);
+    }
+
+    return `
+      <div class="reading-sets-section-row">
+        <span class="sets-bar-label">${meta.icon} ${escapeHtml(rowSourceLabel || `${meta.label} Sets`)}:</span>
+        <div class="sets-chips-row">${chips.join("")}</div>
+        <button type="button" class="btn btn-secondary btn-small sets-open-manage-btn sets-bar-btn-icon" data-set-section="${section}">${CUTE_MANAGE_SETS_SVG}<span>Manage</span></button>
+      </div>
+    `;
+  };
+
+  if (readingSourceFilter === "all") {
+    barEl.innerHTML = [
+      renderSectionRow("words", { includeAllChip: false }),
+      renderSectionRow("pairs", { includeAllChip: false }),
+      renderSectionRow("difficult", { includeAllChip: false }),
+    ].join("");
+  } else {
+    barEl.innerHTML = renderSectionRow(readingSourceFilter, { includeAllChip: true });
+  }
+}
+
+function syncTargetSetSelectOptions(section, selectEl) {
+  if (!selectEl) return;
+  const prev = selectEl.value;
+  const sets = getSectionSets(section);
+  selectEl.innerHTML =
+    '<option value="">— No Set (Unassigned) —</option>' +
+    sets.map((s) => `<option value="${escapeHtml(s.id)}">🔖 ${escapeHtml(s.name)}</option>`).join("");
+  if (sets.some((s) => s.id === prev)) {
+    selectEl.value = prev;
+  }
+}
+
+function refreshAllCustomSetsUI() {
+  const isOn = getSetsMode();
+  document.body.classList.toggle("sets-mode-on", isOn);
+
+  document.getElementById("entry-set-form-group")?.classList.toggle("hidden", !isOn);
+  document.getElementById("pair-set-form-group")?.classList.toggle("hidden", !isOn);
+
+  if (isOn) {
+    syncTargetSetSelectOptions("words", document.getElementById("entry-target-set-select"));
+    syncTargetSetSelectOptions("pairs", document.getElementById("pair-target-set-select"));
+  }
+
+  renderSectionSetsBar("words", document.getElementById("words-sets-bar"));
+  renderSectionSetsBar("pairs", document.getElementById("pairs-sets-bar"));
+  renderSectionSetsBar("difficult", document.getElementById("difficult-sets-bar"));
+  renderReadingSetsBar();
+}
+
+function applySetsMode(enabled) {
+  const isOn = Boolean(enabled);
+  try {
+    localStorage.setItem(SETS_MODE_KEY, String(isOn));
+  } catch (err) {
+    // non-fatal
+  }
+  const toggle = document.getElementById("sets-mode-toggle");
+  if (toggle) toggle.checked = isOn;
+  if (!isOn && bulkSetSelectState.active) {
+    exitBulkSetSelectMode({ rerender: false });
+  }
+  refreshAllCustomSetsUI();
+  renderTable();
+  if (typeof renderPairsList === "function" && pairsCardsContainer) {
+    renderPairsList();
+  }
+  if (activeAppSection === "difficult") {
+    renderDifficultSection();
+  }
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") {
+    renderReadingSection();
+  }
+  updateBulkSetDockUI();
+}
+
+// =====================================================================
+// BULK SELECTION & RANGE SELECTION FOR CUSTOM SETS
+// =====================================================================
+const bulkSetSelectState = {
+  active: false,
+  section: "words",
+  rangeMode: false,
+  rangeAnchorKey: "",
+  selectedKeys: new Set(),
+};
+
+function makeBulkSelectKey(kind, id) {
+  return `${kind === "pair" ? "pair" : "entry"}:${id}`;
+}
+
+function parseBulkSelectKey(key) {
+  const idx = typeof key === "string" ? key.indexOf(":") : -1;
+  if (idx < 0) return null;
+  return { kind: key.slice(0, idx), id: key.slice(idx + 1) };
+}
+
+function isBulkSetSelectActiveFor(section) {
+  return Boolean(getSetsMode() && bulkSetSelectState.active && bulkSetSelectState.section === section);
+}
+
+function getBulkSelectItemClass(section, kind, id, styleKind = "card") {
+  if (!isBulkSetSelectActiveFor(section)) return "";
+  const key = makeBulkSelectKey(kind, id);
+  const cls = [styleKind === "row" ? "bulk-selectable-row" : "bulk-selectable-card"];
+  if (bulkSetSelectState.selectedKeys.has(key)) cls.push("is-bulk-selected");
+  if (bulkSetSelectState.rangeMode && bulkSetSelectState.rangeAnchorKey === key) cls.push("is-range-anchor");
+  return cls.join(" ");
+}
+
+function renderBulkSelectCheckboxHtml(section, kind, id) {
+  if (!isBulkSetSelectActiveFor(section)) return "";
+  const key = makeBulkSelectKey(kind, id);
+  const checked = bulkSetSelectState.selectedKeys.has(key);
+  const isAnchor = bulkSetSelectState.rangeMode && bulkSetSelectState.rangeAnchorKey === key;
+  return `<label class="bulk-set-check-label" title="Select item (Shift+Click for range)"><input type="checkbox" class="bulk-set-item-checkbox" ${checked ? "checked" : ""}>${isAnchor ? '<span class="bulk-range-anchor-tag">Start</span>' : ""}</label>`;
+}
+
+function getBulkSectionContainer(section) {
+  if (section === "words") return document.getElementById("table-container");
+  if (section === "pairs") return document.getElementById("pairs-cards-container");
+  if (section === "difficult") return document.getElementById("difficult-items-list");
+  return null;
+}
+
+function syncBulkSelectionDomInContainer(section) {
+  const container = getBulkSectionContainer(section);
+  if (!container) return;
+  const active = isBulkSetSelectActiveFor(section);
+  container.querySelectorAll("[data-select-kind][data-select-id]").forEach((el) => {
+    const key = makeBulkSelectKey(el.dataset.selectKind, el.dataset.selectId);
+    const selected = active && bulkSetSelectState.selectedKeys.has(key);
+    const isAnchor = active && bulkSetSelectState.rangeMode && bulkSetSelectState.rangeAnchorKey === key;
+    el.classList.toggle("is-bulk-selected", selected);
+    el.classList.toggle("is-range-anchor", isAnchor);
+    const cb = el.querySelector(".bulk-set-item-checkbox");
+    if (cb) cb.checked = selected;
+    const labelEl = el.querySelector(".bulk-set-check-label");
+    if (labelEl) {
+      let tag = labelEl.querySelector(".bulk-range-anchor-tag");
+      if (isAnchor && !tag) {
+        tag = document.createElement("span");
+        tag.className = "bulk-range-anchor-tag";
+        tag.textContent = "Start";
+        labelEl.appendChild(tag);
+      } else if (!isAnchor && tag) {
+        tag.remove();
+      }
+    }
+  });
+}
+
+function updateBulkSetDockUI() {
+  const dock = document.getElementById("bulk-set-dock");
+  if (!dock) return;
+  const isActive = getSetsMode() && bulkSetSelectState.active;
+  document.body.classList.toggle("bulk-set-select-active", isActive);
+  dock.classList.toggle("hidden", !isActive);
+  if (!isActive) return;
+
+  const section = bulkSetSelectState.section;
+  const count = bulkSetSelectState.selectedKeys.size;
+  const meta = CUSTOM_SET_SECTION_META[section] || CUSTOM_SET_SECTION_META.words;
+
+  const badgeEl = document.getElementById("bulk-set-count-badge");
+  if (badgeEl) badgeEl.textContent = `${count} selected (${meta.label})`;
+
+  document.getElementById("bulk-mode-single-btn")?.classList.toggle("active", !bulkSetSelectState.rangeMode);
+  document.getElementById("bulk-mode-range-btn")?.classList.toggle("active", bulkSetSelectState.rangeMode);
+
+  const hintEl = document.getElementById("bulk-set-mode-hint");
+  if (hintEl) {
+    if (bulkSetSelectState.rangeMode) {
+      hintEl.textContent = bulkSetSelectState.rangeAnchorKey
+        ? "Start marked — now tap End item to select range"
+        : "Tap Start item, then tap End item";
+    } else {
+      hintEl.textContent = "Click to select · Shift+Click for range";
+    }
+  }
+
+  const targetSel = document.getElementById("bulk-set-target-select");
+  const sets = getSectionSets(section);
+  if (targetSel) {
+    const prev = targetSel.value;
+    targetSel.innerHTML = sets.length
+      ? sets.map((s) => `<option value="${escapeHtml(s.id)}">🔖 ${escapeHtml(s.name)}</option>`).join("")
+      : '<option value="">— No sets yet —</option>';
+    if (sets.some((s) => s.id === prev)) {
+      targetSel.value = prev;
+    } else if (activeSectionSetFilter[section] && sets.some((s) => s.id === activeSectionSetFilter[section])) {
+      targetSel.value = activeSectionSetFilter[section];
+    }
+  }
+
+  const addBtn = document.getElementById("bulk-add-to-set-btn");
+  if (addBtn) {
+    const hasSet = Boolean(targetSel?.value);
+    addBtn.disabled = count === 0 || !hasSet;
+    addBtn.textContent = count > 0 ? `Add ${count} to Set` : "Add to Set";
+  }
+
+  const createAddBtn = document.getElementById("bulk-create-and-add-btn");
+  if (createAddBtn) {
+    createAddBtn.textContent = count > 0 ? `Create & Add (${count})` : "Create Set";
+  }
+
+  if (sets.length === 0) {
+    document.getElementById("bulk-inline-new-wrap")?.classList.remove("hidden");
+  }
+}
+
+function rerenderSectionForBulkMode(section) {
+  refreshAllCustomSetsUI();
+  if (section === "words") renderTable();
+  else if (section === "pairs" && typeof renderPairsList === "function") renderPairsList();
+  else if (section === "difficult") renderDifficultSection();
+  updateBulkSetDockUI();
+}
+
+function enterBulkSetSelectMode(section) {
+  if (!getSetsMode() || !CUSTOM_SET_SECTIONS.includes(section)) return;
+  bulkSetSelectState.active = true;
+  bulkSetSelectState.section = section;
+  bulkSetSelectState.rangeAnchorKey = "";
+  bulkSetSelectState.selectedKeys.clear();
+  rerenderSectionForBulkMode(section);
+}
+
+function exitBulkSetSelectMode({ rerender = true } = {}) {
+  const prevSection = bulkSetSelectState.section;
+  bulkSetSelectState.active = false;
+  bulkSetSelectState.rangeMode = false;
+  bulkSetSelectState.rangeAnchorKey = "";
+  bulkSetSelectState.selectedKeys.clear();
+  document.getElementById("bulk-inline-new-wrap")?.classList.add("hidden");
+  if (rerender) {
+    rerenderSectionForBulkMode(prevSection);
+  } else {
+    refreshAllCustomSetsUI();
+    updateBulkSetDockUI();
+  }
+}
+
+function toggleBulkSetSelectMode(section) {
+  if (isBulkSetSelectActiveFor(section)) {
+    exitBulkSetSelectMode({ rerender: true });
+  } else {
+    enterBulkSetSelectMode(section);
+  }
+}
+
+function handleBulkSelectionClick(section, e) {
+  if (!isBulkSetSelectActiveFor(section)) return false;
+  if (
+    e.target.closest(
+      ".speak-btn, .pair-speak-btn, .difficult-entry-speak-btn, .edit-btn, .pair-edit-btn, .delete-btn, .pair-delete-btn, .difficult-remove-btn, .difficult-owl-btn, .item-set-assign-btn, .row-thumb, a"
+    )
+  ) {
+    return false;
+  }
+
+  const itemEl = e.target.closest("[data-select-kind][data-select-id]");
+  if (!itemEl) return false;
+
+  if (e.target.closest(".bulk-set-check-label")) {
+    e.preventDefault();
+  }
+
+  const key = makeBulkSelectKey(itemEl.dataset.selectKind, itemEl.dataset.selectId);
+  const container = getBulkSectionContainer(section);
+  const orderedEls = container ? Array.from(container.querySelectorAll("[data-select-kind][data-select-id]")) : [];
+  const orderedKeys = orderedEls.map((el) => makeBulkSelectKey(el.dataset.selectKind, el.dataset.selectId));
+
+  if (e.shiftKey && bulkSetSelectState.rangeAnchorKey) {
+    const startIdx = orderedKeys.indexOf(bulkSetSelectState.rangeAnchorKey);
+    const endIdx = orderedKeys.indexOf(key);
+    if (startIdx >= 0 && endIdx >= 0) {
+      const lo = Math.min(startIdx, endIdx);
+      const hi = Math.max(startIdx, endIdx);
+      for (let i = lo; i <= hi; i++) {
+        bulkSetSelectState.selectedKeys.add(orderedKeys[i]);
+      }
+      syncBulkSelectionDomInContainer(section);
+      updateBulkSetDockUI();
+      return true;
+    }
+  }
+
+  if (bulkSetSelectState.rangeMode) {
+    if (!bulkSetSelectState.rangeAnchorKey) {
+      bulkSetSelectState.rangeAnchorKey = key;
+      bulkSetSelectState.selectedKeys.add(key);
+    } else {
+      const startIdx = orderedKeys.indexOf(bulkSetSelectState.rangeAnchorKey);
+      const endIdx = orderedKeys.indexOf(key);
+      if (startIdx >= 0 && endIdx >= 0) {
+        const lo = Math.min(startIdx, endIdx);
+        const hi = Math.max(startIdx, endIdx);
+        for (let i = lo; i <= hi; i++) {
+          bulkSetSelectState.selectedKeys.add(orderedKeys[i]);
+        }
+      } else {
+        bulkSetSelectState.selectedKeys.add(key);
+      }
+      bulkSetSelectState.rangeAnchorKey = "";
+    }
+    syncBulkSelectionDomInContainer(section);
+    updateBulkSetDockUI();
+    return true;
+  }
+
+  if (bulkSetSelectState.selectedKeys.has(key)) {
+    bulkSetSelectState.selectedKeys.delete(key);
+  } else {
+    bulkSetSelectState.selectedKeys.add(key);
+  }
+  bulkSetSelectState.rangeAnchorKey = key;
+  syncBulkSelectionDomInContainer(section);
+  updateBulkSetDockUI();
+  return true;
+}
+
+function addBulkSelectedToSet(section, setId) {
+  if (!setId || bulkSetSelectState.selectedKeys.size === 0) return 0;
+  const target = getSectionSets(section).find((s) => s.id === setId);
+  if (!target) return 0;
+  let added = 0;
+  bulkSetSelectState.selectedKeys.forEach((key) => {
+    const parsed = parseBulkSelectKey(key);
+    if (!parsed) return;
+    if (!setContainsItem(section, target, parsed.kind, parsed.id)) {
+      added++;
+    }
+    if (section === "difficult") {
+      target.items = Array.isArray(target.items) ? target.items : [];
+      if (!target.items.some((it) => it.kind === parsed.kind && it.id === parsed.id)) {
+        target.items.push({ kind: parsed.kind, id: parsed.id });
+      }
+    } else {
+      target.itemIds = Array.isArray(target.itemIds) ? target.itemIds : [];
+      if (!target.itemIds.includes(parsed.id)) {
+        target.itemIds.push(parsed.id);
+      }
+    }
+  });
+  target.updatedAt = Date.now();
+  saveCustomSetsStore();
+  return added;
+}
+
+// Custom Sets Modal State & Helpers
+let customSetsModalState = {
+  mode: "manage", // "manage" | "assign"
+  section: "words",
+  itemKind: "entry",
+  itemId: "",
+  renamingSetId: "",
+};
+
+function getCustomSetItemTitle(kind, itemId) {
+  if (kind === "pair") {
+    const p = wordPairs.find((x) => x.id === itemId);
+    return p ? `${p.wordA} ↔ ${p.wordB}` : "Word Pair";
+  }
+  const e = entries.find((x) => x.id === itemId);
+  return e ? e.word : "Word";
+}
+
+function setCustomSetsModalError(msg) {
+  const el = document.getElementById("custom-sets-modal-error");
+  if (!el) return;
+  if (!msg) {
+    el.textContent = "";
+    el.classList.add("hidden");
+  } else {
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+}
+
+function renderCustomSetsModalBody() {
+  const { mode, section, itemKind, itemId, renamingSetId } = customSetsModalState;
+  const meta = CUSTOM_SET_SECTION_META[section] || CUSTOM_SET_SECTION_META.words;
+  const titleEl = document.getElementById("custom-sets-modal-title");
+  const subtitleEl = document.getElementById("custom-sets-modal-subtitle");
+  const assignWrap = document.getElementById("custom-sets-assign-wrap");
+  const manageWrap = document.getElementById("custom-sets-manage-wrap");
+  const assignList = document.getElementById("custom-sets-assign-list");
+  const manageList = document.getElementById("custom-sets-manage-list");
+  const createLabel = document.getElementById("custom-set-new-name-label");
+
+  const sets = getSectionSets(section);
+
+  if (mode === "assign") {
+    if (titleEl) titleEl.textContent = `${meta.icon} Assign to ${meta.label} Sets`;
+    if (subtitleEl) {
+      subtitleEl.textContent = `Choose which ${meta.label} sets "${getCustomSetItemTitle(itemKind, itemId)}" belongs to:`;
+    }
+    if (createLabel) createLabel.textContent = `Or create a new ${meta.label} set & assign`;
+    assignWrap?.classList.remove("hidden");
+    manageWrap?.classList.add("hidden");
+
+    if (assignList) {
+      assignList.innerHTML = sets.length
+        ? sets
+            .map((s) => {
+              const checked = setContainsItem(section, s, itemKind, itemId);
+              const count = getSetMemberCount(section, s);
+              return `
+                <label class="custom-set-assign-row">
+                  <span class="custom-set-assign-left">
+                    <input type="checkbox" class="custom-set-assign-checkbox" data-set-id="${escapeHtml(s.id)}" ${checked ? "checked" : ""}>
+                    <span class="custom-set-name-with-icon">${renderCuteSetSvg(s)}<span>${escapeHtml(s.name)}</span></span>
+                  </span>
+                  <span class="set-chip-count">${count} ${count === 1 ? "item" : "items"}</span>
+                </label>
+              `;
+            })
+            .join("")
+        : `<p class="empty-state" style="padding:0.4rem 0;">No ${escapeHtml(meta.label)} sets yet — create one below.</p>`;
+    }
+  } else {
+    if (titleEl) titleEl.textContent = `${meta.icon} Manage ${meta.label} Sets`;
+    if (subtitleEl) {
+      subtitleEl.textContent = `Create, rename, or remove sets separately for ${meta.label} (such as chapters, weeks, or topics). Deleting a set keeps all your words and pairs.`;
+    }
+    if (createLabel) createLabel.textContent = `Create New ${meta.label} Set`;
+    assignWrap?.classList.add("hidden");
+    manageWrap?.classList.remove("hidden");
+
+    if (manageList) {
+      manageList.innerHTML = sets.length
+        ? sets
+            .map((s) => {
+              const count = getSetMemberCount(section, s);
+              if (renamingSetId === s.id) {
+                return `
+                  <div class="custom-set-manage-row" data-set-id="${escapeHtml(s.id)}">
+                    <input type="text" class="custom-set-rename-input" data-set-id="${escapeHtml(s.id)}" value="${escapeHtml(s.name)}" maxlength="80" style="flex:1 1 auto;">
+                    <div class="custom-set-manage-actions">
+                      <button type="button" class="btn btn-primary btn-small custom-set-rename-save-btn" data-set-id="${escapeHtml(s.id)}">Save</button>
+                      <button type="button" class="btn btn-secondary btn-small custom-set-rename-cancel-btn">Cancel</button>
+                    </div>
+                  </div>
+                `;
+              }
+              return `
+                <div class="custom-set-manage-row" data-set-id="${escapeHtml(s.id)}">
+                  <div class="custom-set-manage-info">
+                    <span class="custom-set-manage-name">${renderCuteSetSvg(s)}<span>${escapeHtml(s.name)}</span></span>
+                    <span class="set-chip-count">(${count})</span>
+                  </div>
+                  <div class="custom-set-manage-actions">
+                    <button type="button" class="btn btn-secondary btn-small custom-set-rename-start-btn" data-set-id="${escapeHtml(s.id)}">Rename</button>
+                    <button type="button" class="btn btn-danger btn-small custom-set-delete-btn" data-set-id="${escapeHtml(s.id)}">Delete</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<p class="empty-state" style="padding:0.4rem 0;">No ${escapeHtml(meta.label)} sets yet — create your first one below.</p>`;
+    }
+  }
+}
+
+function openManageSetsModal(section, { focusNewInput = false } = {}) {
+  if (!CUSTOM_SET_SECTIONS.includes(section)) return;
+  customSetsModalState = {
+    mode: "manage",
+    section,
+    itemKind: section === "pairs" ? "pair" : "entry",
+    itemId: "",
+    renamingSetId: "",
+  };
+  setCustomSetsModalError("");
+  const inputEl = document.getElementById("custom-set-new-name-input");
+  if (inputEl) inputEl.value = "";
+  renderCustomSetsModalBody();
+  const modal = document.getElementById("custom-sets-modal");
+  modal?.classList.remove("hidden");
+  if (focusNewInput || getSectionSets(section).length === 0) {
+    inputEl?.focus();
+  }
+}
+
+function openAssignItemToSetModal(section, itemKind, itemId) {
+  if (!CUSTOM_SET_SECTIONS.includes(section) || !itemId) return;
+  customSetsModalState = {
+    mode: "assign",
+    section,
+    itemKind: itemKind === "pair" ? "pair" : "entry",
+    itemId,
+    renamingSetId: "",
+  };
+  setCustomSetsModalError("");
+  const inputEl = document.getElementById("custom-set-new-name-input");
+  if (inputEl) inputEl.value = "";
+  renderCustomSetsModalBody();
+  const modal = document.getElementById("custom-sets-modal");
+  modal?.classList.remove("hidden");
+  if (getSectionSets(section).length === 0) {
+    inputEl?.focus();
+  }
+}
+
+function closeCustomSetsModal() {
+  document.getElementById("custom-sets-modal")?.classList.add("hidden");
+  customSetsModalState.renamingSetId = "";
+  setCustomSetsModalError("");
+}
+
+function refreshViewsAfterSetChange(section) {
+  refreshAllCustomSetsUI();
+  if (section === "words") {
+    renderTable();
+  } else if (section === "pairs") {
+    if (typeof renderPairsList === "function") renderPairsList();
+  } else if (section === "difficult") {
+    renderDifficultSection();
+  }
+  if (activeAppSection === "reading" && typeof renderReadingSection === "function") {
+    renderReadingSection();
+  }
+  if (typeof updateBulkSetDockUI === "function") {
+    updateBulkSetDockUI();
   }
 }
 
@@ -16627,6 +17730,9 @@ function toggleDifficultState(kind, id, triggerBtnEl) {
   if (activeAppSection === "reading" && typeof renderReadingSection === "function") {
     renderReadingSection();
   }
+  if (typeof refreshAllCustomSetsUI === "function") {
+    refreshAllCustomSetsUI();
+  }
 
   if (nextDifficult) {
     requestAnimationFrame(() => {
@@ -16662,6 +17768,16 @@ function getFilteredDifficultItems() {
 
   const combined = [...difficultWords, ...difficultPairs]
     .filter((item) => {
+      if (
+        typeof getSetsMode === "function" &&
+        getSetsMode() &&
+        typeof itemMatchesSetFilter === "function"
+      ) {
+        const itemId = item.kind === "entry" ? item.entry.id : item.pair.id;
+        if (!itemMatchesSetFilter("difficult", item.kind, itemId, activeSectionSetFilter.difficult)) {
+          return false;
+        }
+      }
       if (!query) return true;
       if (item.kind === "entry") {
         const e = item.entry;
@@ -17186,10 +18302,19 @@ function renderDifficultSection() {
             ? `p. ${e.pageStart}`
             : `pp. ${e.pageStart}-${e.pageEnd}`;
 
+        const difficultSetsStripHtml =
+          typeof getSetsMode === "function" && getSetsMode() && typeof renderItemSetsStripHtml === "function"
+            ? renderItemSetsStripHtml("difficult", "entry", e.id)
+            : "";
+
+        const diffEntryBulkCls = typeof getBulkSelectItemClass === "function" ? getBulkSelectItemClass("difficult", "entry", e.id, "card") : "";
+        const diffEntryCheckHtml = typeof renderBulkSelectCheckboxHtml === "function" ? renderBulkSelectCheckboxHtml("difficult", "entry", e.id) : "";
+
         return `
-          <article class="card difficult-word-card" data-difficult-kind="entry" data-id="${escapeHtml(e.id)}">
+          <article class="card difficult-word-card ${diffEntryBulkCls}" data-difficult-kind="entry" data-id="${escapeHtml(e.id)}" data-select-kind="entry" data-select-id="${escapeHtml(e.id)}">
             <div class="difficult-word-top">
               <div class="difficult-word-identity">
+                ${diffEntryCheckHtml}
                 <span class="difficult-kind-pill">🦉 Single Word</span>
                 <h3 class="difficult-word-title">${escapeHtml(e.word)}</h3>
                 <span class="difficult-meta-pill">${escapeHtml(e.bookTitle)} · ${escapeHtml(pageLabel)}</span>
@@ -17200,6 +18325,7 @@ function renderDifficultSection() {
               </div>
               <button type="button" class="difficult-remove-btn" data-difficult-kind="entry" data-id="${escapeHtml(e.id)}">✕ Remove from Difficult</button>
             </div>
+            ${difficultSetsStripHtml}
             ${phText ? `<div class="pair-word-phonetics" style="margin-bottom:0.4rem;">${escapeHtml(phText)}</div>` : ""}
             ${
               definitions.length
@@ -17254,15 +18380,25 @@ function renderDifficultSection() {
           ? "pair-word-box--neg"
           : "pair-word-box--neu";
 
+      const difficultPairSetsStripHtml =
+        typeof getSetsMode === "function" && getSetsMode() && typeof renderItemSetsStripHtml === "function"
+          ? renderItemSetsStripHtml("difficult", "pair", pair.id)
+          : "";
+
+      const diffPairBulkCls = typeof getBulkSelectItemClass === "function" ? getBulkSelectItemClass("difficult", "pair", pair.id, "card") : "";
+      const diffPairCheckHtml = typeof renderBulkSelectCheckboxHtml === "function" ? renderBulkSelectCheckboxHtml("difficult", "pair", pair.id) : "";
+
       return `
-        <article class="card pair-card difficult-word-card" data-difficult-kind="pair" data-id="${escapeHtml(pair.id)}">
+        <article class="card pair-card difficult-word-card ${diffPairBulkCls}" data-difficult-kind="pair" data-id="${escapeHtml(pair.id)}" data-select-kind="pair" data-select-id="${escapeHtml(pair.id)}">
           <div class="pair-card-header">
             <div class="pair-card-badges-left">
+              ${diffPairCheckHtml}
               <span class="difficult-kind-pill">🦉 Word Pair</span>
               <span class="pair-type-pill">${escapeHtml(pair.pairType)}</span>
             </div>
             <button type="button" class="difficult-remove-btn" data-difficult-kind="pair" data-id="${escapeHtml(pair.id)}">✕ Remove from Difficult</button>
           </div>
+          ${difficultPairSetsStripHtml}
           <div class="pair-comparison-grid">
             <div class="pair-word-box ${boxClassA}">
               <div class="pair-word-head">
@@ -17305,6 +18441,7 @@ function initGlobalLayoutAndPairAppearanceControls() {
   applyCompactPronunciation(getCompactPronunciation());
   applyDifficultWordsMode(getDifficultWordsMode());
   applyPairAllowSingleWord(getPairAllowSingleWord());
+  applySetsMode(getSetsMode());
 
   const hideTabsToggle = document.getElementById("hide-section-tabs-toggle");
   hideTabsToggle?.addEventListener("change", () => applyHideSectionTabs(hideTabsToggle.checked));
@@ -17321,6 +18458,9 @@ function initGlobalLayoutAndPairAppearanceControls() {
   const allowSinglePairToggle = document.getElementById("pair-allow-single-word-toggle");
   allowSinglePairToggle?.addEventListener("change", () => applyPairAllowSingleWord(allowSinglePairToggle.checked));
 
+  const setsModeToggle = document.getElementById("sets-mode-toggle");
+  setsModeToggle?.addEventListener("change", () => applySetsMode(setsModeToggle.checked));
+
   document.getElementById("difficult-search-input")?.addEventListener("input", debounce(renderDifficultSection, 150));
   document.getElementById("difficult-type-filter-row")?.addEventListener("click", (e) => {
     const chip = e.target.closest(".pair-filter-chip");
@@ -17333,6 +18473,16 @@ function initGlobalLayoutAndPairAppearanceControls() {
   });
 
   document.getElementById("difficult-items-list")?.addEventListener("click", (e) => {
+    const assignSetBtn = e.target.closest(".item-set-assign-btn");
+    if (assignSetBtn) {
+      e.stopPropagation();
+      openAssignItemToSetModal(
+        assignSetBtn.dataset.setSection || "difficult",
+        assignSetBtn.dataset.itemKind || "entry",
+        assignSetBtn.dataset.itemId || ""
+      );
+      return;
+    }
     const removeBtn = e.target.closest(".difficult-remove-btn");
     if (removeBtn) {
       toggleDifficultState(removeBtn.dataset.difficultKind || "entry", removeBtn.dataset.id, null);
@@ -17348,6 +18498,10 @@ function initGlobalLayoutAndPairAppearanceControls() {
     if (pairSpeakBtn) {
       const pair = wordPairs.find((p) => p.id === pairSpeakBtn.dataset.pairId);
       if (pair) playPairCardPronunciation(pair, pairSpeakBtn.dataset.side, pairSpeakBtn.dataset.accent);
+      return;
+    }
+    if (typeof handleBulkSelectionClick === "function" && handleBulkSelectionClick("difficult", e)) {
+      return;
     }
   });
 
@@ -18727,6 +19881,14 @@ function renderPairsList() {
           return false;
         }
       }
+      if (
+        typeof getSetsMode === "function" &&
+        getSetsMode() &&
+        typeof itemMatchesSetFilter === "function" &&
+        !itemMatchesSetFilter("pairs", "pair", pair.id, activeSectionSetFilter.pairs)
+      ) {
+        return false;
+      }
       if (query) {
         const infoA = findRegisterWordInfo(pair.wordA);
         const infoB = findRegisterWordInfo(pair.wordB);
@@ -18897,10 +20059,19 @@ function renderPairsList() {
         ? renderDifficultOwlButtonHtml("pair", pair.id, Boolean(pair.isDifficult))
         : "";
 
+      const pairSetsStripHtml =
+        typeof getSetsMode === "function" && getSetsMode() && typeof renderItemSetsStripHtml === "function"
+          ? renderItemSetsStripHtml("pairs", "pair", pair.id)
+          : "";
+
+      const pairBulkCls = typeof getBulkSelectItemClass === "function" ? getBulkSelectItemClass("pairs", "pair", pair.id, "card") : "";
+      const pairCheckHtml = typeof renderBulkSelectCheckboxHtml === "function" ? renderBulkSelectCheckboxHtml("pairs", "pair", pair.id) : "";
+
       return `
-        <article class="card pair-card${isStudyLocked ? " pair-card--study-hidden" : ""}" data-pair-id="${escapeHtml(pair.id)}">
+        <article class="card pair-card${isStudyLocked ? " pair-card--study-hidden" : ""} ${pairBulkCls}" data-pair-id="${escapeHtml(pair.id)}" data-select-kind="pair" data-select-id="${escapeHtml(pair.id)}">
           <div class="pair-card-header">
             <div class="pair-card-badges-left">
+              ${pairCheckHtml}
               ${typePillHtml}
               ${pairDifficultBtnHtml}
               ${pairsStudyHideMode && !isStudyLocked ? `<span class="sentence-card-meta">Revealed (click card to hide)</span>` : ""}
@@ -18910,6 +20081,7 @@ function renderPairsList() {
               <button type="button" class="icon-btn danger pair-delete-btn" data-pair-id="${escapeHtml(pair.id)}" title="Delete pair">🗑️</button>
             </div>
           </div>
+          ${pairSetsStripHtml}
 
           <div class="pair-comparison-grid">
             <div class="pair-word-box ${boxClassA}">
@@ -19302,6 +20474,7 @@ function initGrePairsSection() {
       updatedAt: now,
     };
 
+    let savedPairId = nextRecord.id;
     if (editingPairId) {
       const idx = wordPairs.findIndex((p) => p.id === editingPairId);
       if (idx >= 0) {
@@ -19310,7 +20483,13 @@ function initGrePairsSection() {
         wordPairs.push(normalizeWordPair(nextRecord));
       }
     } else {
-      wordPairs.push(normalizeWordPair(nextRecord));
+      const createdPair = normalizeWordPair(nextRecord);
+      savedPairId = createdPair.id;
+      wordPairs.push(createdPair);
+    }
+
+    if (!editingPairId && typeof assignPairToSelectedTargetSet === "function") {
+      assignPairToSelectedTargetSet(savedPairId);
     }
 
     saveWordPairs();
@@ -19318,6 +20497,7 @@ function initGrePairsSection() {
     renderPairsList();
     updateDifficultNavBadge();
     if (activeAppSection === "difficult") renderDifficultSection();
+    if (typeof refreshAllCustomSetsUI === "function") refreshAllCustomSetsUI();
   });
 
   pairSearchInput?.addEventListener("input", debounce(renderPairsList, 150));
@@ -19349,10 +20529,25 @@ function initGrePairsSection() {
   });
 
   pairsCardsContainer?.addEventListener("click", (e) => {
+    const assignSetBtn = e.target.closest(".item-set-assign-btn");
+    if (assignSetBtn) {
+      e.stopPropagation();
+      openAssignItemToSetModal(
+        assignSetBtn.dataset.setSection || "pairs",
+        assignSetBtn.dataset.itemKind || "pair",
+        assignSetBtn.dataset.itemId || ""
+      );
+      return;
+    }
+
     const owlBtn = e.target.closest(".difficult-owl-btn");
     if (owlBtn) {
       e.stopPropagation();
       toggleDifficultState(owlBtn.dataset.difficultKind || "pair", owlBtn.dataset.id, owlBtn);
+      return;
+    }
+
+    if (typeof handleBulkSelectionClick === "function" && handleBulkSelectionClick("pairs", e)) {
       return;
     }
 
@@ -19376,12 +20571,16 @@ function initGrePairsSection() {
       if (!target) return;
       if (!confirm(`Delete GRE pair "${target.wordA}" & "${target.wordB}"?`)) return;
       wordPairs = wordPairs.filter((p) => p.id !== id);
+      if (typeof pruneItemFromCustomSets === "function") {
+        pruneItemFromCustomSets("pair", id);
+      }
       if (editingPairId === id) resetPairForm();
       revealedPairIds.delete(id);
       saveWordPairs();
       renderPairsList();
       updateDifficultNavBadge();
       if (activeAppSection === "difficult") renderDifficultSection();
+      if (typeof refreshAllCustomSetsUI === "function") refreshAllCustomSetsUI();
       return;
     }
 
@@ -19406,13 +20605,8 @@ initGlobalLayoutAndPairAppearanceControls();
 
 // =====================================================================
 // READING SECTION (Words + GRE Pairs + Difficult Words, reading essentials)
+// (State variables hoisted alongside readingSetFilters above)
 // =====================================================================
-let readingSourceFilter = "all";
-let currentReadingPage = 1;
-const READING_PAGE_SIZE = 60;
-const readingRevealedPairIds = new Set();
-const readingLightingPairIds = new Set();
-const readingJustRevealedPairIds = new Set();
 
 function toggleReadingPairReveal(pairId) {
   if (!focusHideMode || !pairId) return;
@@ -19450,6 +20644,7 @@ function getReadingItems() {
   const source = readingSourceFilter;
   const selectedBook = readingBookFilter?.value || "";
   const query = (readingSearchInput?.value || "").trim().toLowerCase();
+  const setsOn = typeof getSetsMode === "function" && getSetsMode();
 
   let wordEntries = [];
   let pairItems = [];
@@ -19469,7 +20664,15 @@ function getReadingItems() {
       .map((p) => ({ kind: "pair", sortAt: p.difficultAddedAt || p.updatedAt || p.createdAt || 0, pair: p }));
     return [...diffWords, ...diffPairs]
       .sort((a, b) => b.sortAt - a.sortAt)
-      .filter((item) => matchesReadingFilters(item, selectedBook, query));
+      .filter((item) => {
+        if (setsOn && readingSetFilters.difficult) {
+          const itemId = item.kind === "entry" ? item.entry.id : item.pair.id;
+          if (!itemMatchesSetFilter("difficult", item.kind, itemId, readingSetFilters.difficult)) {
+            return false;
+          }
+        }
+        return matchesReadingFilters(item, selectedBook, query);
+      });
   } else {
     wordEntries = entries.slice().sort(compareEntriesForExport);
     pairItems = wordPairs
@@ -19482,7 +20685,16 @@ function getReadingItems() {
     ...pairItems.map((pair) => ({ kind: "pair", pair })),
   ];
 
-  return combined.filter((item) => matchesReadingFilters(item, selectedBook, query));
+  return combined.filter((item) => {
+    if (setsOn) {
+      if (source === "words" && readingSetFilters.words && item.kind === "entry") {
+        if (!itemMatchesSetFilter("words", "entry", item.entry.id, readingSetFilters.words)) return false;
+      } else if (source === "pairs" && readingSetFilters.pairs && item.kind === "pair") {
+        if (!itemMatchesSetFilter("pairs", "pair", item.pair.id, readingSetFilters.pairs)) return false;
+      }
+    }
+    return matchesReadingFilters(item, selectedBook, query);
+  });
 }
 
 function matchesReadingFilters(item, selectedBook, query) {
@@ -19626,6 +20838,12 @@ function renderReadingEntryCardHtml(e) {
     bodyHtml = `<div class="reading-content-body">${parts.join("")}</div>`;
   }
 
+  const readingEntrySetSection = readingSourceFilter === "difficult" ? "difficult" : "words";
+  const readingEntrySetsHtml =
+    typeof getSetsMode === "function" && getSetsMode()
+      ? renderItemSetsStripHtml(readingEntrySetSection, "entry", e.id, { readOnly: true })
+      : "";
+
   return `
     <article class="card reading-card${e.isDifficult ? " reading-card--difficult" : ""}" data-reading-kind="entry" data-id="${escapeHtml(e.id)}">
       <div class="reading-word-top">
@@ -19644,6 +20862,7 @@ function renderReadingEntryCardHtml(e) {
           ${renderDifficultOwlButtonHtml("entry", e.id, Boolean(e.isDifficult))}
         </div>
       </div>
+      ${readingEntrySetsHtml}
       ${phText ? `<div class="pair-word-phonetics" style="margin-bottom:0.45rem;">${escapeHtml(phText)}</div>` : ""}
       ${bodyHtml}
     </article>
@@ -19799,6 +21018,12 @@ function renderReadingPairCardHtml(pair) {
 
   const titleBtnClass = `reading-pair-title-btn reading-pair-reveal-trigger${focusActive ? " word-focus-clickable" : ""}`;
 
+  const readingPairSetSection = readingSourceFilter === "difficult" ? "difficult" : "pairs";
+  const readingPairSetsHtml =
+    typeof getSetsMode === "function" && getSetsMode()
+      ? renderItemSetsStripHtml(readingPairSetSection, "pair", pair.id, { readOnly: true })
+      : "";
+
   return `
     <article class="card pair-card reading-card reading-pair-card${pair.isDifficult ? " reading-card--difficult" : ""}${focusLocked ? " pair-card--study-hidden" : ""}" data-reading-kind="pair" data-pair-id="${escapeHtml(pair.id)}">
       <div class="pair-card-header">
@@ -19811,6 +21036,7 @@ function renderReadingPairCardHtml(pair) {
           ${renderDifficultOwlButtonHtml("pair", pair.id, Boolean(pair.isDifficult))}
         </div>
       </div>
+      ${readingPairSetsHtml}
 
       <div class="pair-comparison-grid">
         <div class="pair-word-box ${boxClassA}">
@@ -19873,6 +21099,8 @@ function renderReadingPager(current, total) {
 function renderReadingSection() {
   if (!readingItemsList) return;
 
+  renderReadingSetsBar();
+
   const items = getReadingItems();
   if (readingSummaryBadge) {
     readingSummaryBadge.textContent = `${items.length} ${items.length === 1 ? "item" : "items"}`;
@@ -19907,6 +21135,27 @@ function initReadingSection() {
     const chip = e.target.closest(".pair-filter-chip");
     if (!chip) return;
     readingSourceFilter = chip.dataset.readingSource || "all";
+    document.querySelectorAll("#reading-source-chips .pair-filter-chip").forEach((c) => {
+      c.classList.toggle("active", (c.dataset.readingSource || "all") === readingSourceFilter);
+    });
+    currentReadingPage = 1;
+    renderReadingSection();
+  });
+
+  document.getElementById("reading-sets-bar")?.addEventListener("click", (e) => {
+    const manageBtn = e.target.closest(".sets-open-manage-btn");
+    if (manageBtn) {
+      openManageSetsModal(manageBtn.dataset.setSection || "words");
+      return;
+    }
+    const chip = e.target.closest("[data-reading-set-section]");
+    if (!chip) return;
+    const section = chip.dataset.readingSetSection || "words";
+    const filterVal = chip.dataset.readingSetFilter ?? "";
+
+    readingSourceFilter = section;
+    readingSetFilters[section] = filterVal;
+
     document.querySelectorAll("#reading-source-chips .pair-filter-chip").forEach((c) => {
       c.classList.toggle("active", (c.dataset.readingSource || "all") === readingSourceFilter);
     });
@@ -19984,6 +21233,313 @@ function initReadingSection() {
 }
 
 initReadingSection();
+
+function initCustomSetsBarsAndModal() {
+  ["words-sets-bar", "pairs-sets-bar", "difficult-sets-bar"].forEach((barId) => {
+    const barEl = document.getElementById(barId);
+    barEl?.addEventListener("click", (e) => {
+      const selectModeBtn = e.target.closest(".sets-select-mode-btn");
+      if (selectModeBtn) {
+        toggleBulkSetSelectMode(selectModeBtn.dataset.setSection || barEl.dataset.setSection || "words");
+        return;
+      }
+      const manageBtn = e.target.closest(".sets-open-manage-btn");
+      if (manageBtn) {
+        openManageSetsModal(manageBtn.dataset.setSection || barEl.dataset.setSection || "words");
+        return;
+      }
+      const chip = e.target.closest(".set-filter-chip");
+      if (!chip) return;
+      const section = chip.dataset.setSection || barEl.dataset.setSection || "words";
+      activeSectionSetFilter[section] = chip.dataset.setFilter ?? "";
+      if (section === "words") currentTablePage = 1;
+      refreshViewsAfterSetChange(section);
+    });
+  });
+
+  document.querySelectorAll(".sets-quick-create-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openManageSetsModal(btn.dataset.setSection || "words", { focusNewInput: true });
+    });
+  });
+
+  const modal = document.getElementById("custom-sets-modal");
+  const closeBtn = document.getElementById("custom-sets-modal-close-btn");
+  const createBtn = document.getElementById("custom-set-create-btn");
+  const newInput = document.getElementById("custom-set-new-name-input");
+  const presetChips = document.getElementById("custom-sets-preset-chips");
+  const assignList = document.getElementById("custom-sets-assign-list");
+  const manageList = document.getElementById("custom-sets-manage-list");
+
+  closeBtn?.addEventListener("click", closeCustomSetsModal);
+  modal?.addEventListener("click", (e) => {
+    if (e.target === modal) closeCustomSetsModal();
+  });
+
+  presetChips?.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-set-prefix]");
+    if (!chip || !newInput) return;
+    const prefix = chip.dataset.setPrefix || "";
+    const countNext =
+      getSectionSets(customSetsModalState.section).filter((s) =>
+        s.name.toLowerCase().startsWith(prefix.trim().toLowerCase())
+      ).length + 1;
+    newInput.value = `${prefix}${countNext}`;
+    newInput.focus();
+    newInput.setSelectionRange(prefix.length, newInput.value.length);
+  });
+
+  const handleCreateSet = () => {
+    const res = createSectionSet(customSetsModalState.section, newInput?.value || "");
+    if (!res.ok) {
+      setCustomSetsModalError(res.error);
+      newInput?.focus();
+      return;
+    }
+    setCustomSetsModalError("");
+    if (newInput) newInput.value = "";
+    if (customSetsModalState.mode === "assign" && customSetsModalState.itemId) {
+      setItemMembership(
+        customSetsModalState.section,
+        res.set.id,
+        customSetsModalState.itemKind,
+        customSetsModalState.itemId,
+        true
+      );
+    }
+    renderCustomSetsModalBody();
+    refreshViewsAfterSetChange(customSetsModalState.section);
+    showAppToast?.(`Created ${CUSTOM_SET_SECTION_META[customSetsModalState.section].label} set "${res.set.name}"`);
+  };
+
+  createBtn?.addEventListener("click", handleCreateSet);
+  newInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleCreateSet();
+    }
+  });
+
+  assignList?.addEventListener("change", (e) => {
+    const cb = e.target.closest(".custom-set-assign-checkbox");
+    if (!cb) return;
+    const setId = cb.dataset.setId || "";
+    setItemMembership(
+      customSetsModalState.section,
+      setId,
+      customSetsModalState.itemKind,
+      customSetsModalState.itemId,
+      cb.checked
+    );
+    renderCustomSetsModalBody();
+    refreshViewsAfterSetChange(customSetsModalState.section);
+  });
+
+  manageList?.addEventListener("click", (e) => {
+    const startRenameBtn = e.target.closest(".custom-set-rename-start-btn");
+    if (startRenameBtn) {
+      customSetsModalState.renamingSetId = startRenameBtn.dataset.setId || "";
+      setCustomSetsModalError("");
+      renderCustomSetsModalBody();
+      manageList.querySelector(".custom-set-rename-input")?.focus();
+      return;
+    }
+    const cancelRenameBtn = e.target.closest(".custom-set-rename-cancel-btn");
+    if (cancelRenameBtn) {
+      customSetsModalState.renamingSetId = "";
+      setCustomSetsModalError("");
+      renderCustomSetsModalBody();
+      return;
+    }
+    const saveRenameBtn = e.target.closest(".custom-set-rename-save-btn");
+    if (saveRenameBtn) {
+      const setId = saveRenameBtn.dataset.setId || "";
+      const renameInput = manageList.querySelector(`.custom-set-rename-input[data-set-id="${setId}"]`);
+      const res = renameSectionSet(customSetsModalState.section, setId, renameInput?.value || "");
+      if (!res.ok) {
+        setCustomSetsModalError(res.error);
+        renameInput?.focus();
+        return;
+      }
+      customSetsModalState.renamingSetId = "";
+      setCustomSetsModalError("");
+      renderCustomSetsModalBody();
+      refreshViewsAfterSetChange(customSetsModalState.section);
+      return;
+    }
+    const delBtn = e.target.closest(".custom-set-delete-btn");
+    if (delBtn) {
+      const setId = delBtn.dataset.setId || "";
+      const target = getSectionSets(customSetsModalState.section).find((s) => s.id === setId);
+      if (!target) return;
+      if (!confirm(`Delete set "${target.name}"? Items inside will stay in your register.`)) return;
+      deleteSectionSet(customSetsModalState.section, setId);
+      renderCustomSetsModalBody();
+      refreshViewsAfterSetChange(customSetsModalState.section);
+    }
+  });
+
+  manageList?.addEventListener("keydown", (e) => {
+    const renameInput = e.target.closest(".custom-set-rename-input");
+    if (!renameInput) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      manageList.querySelector(`.custom-set-rename-save-btn[data-set-id="${renameInput.dataset.setId}"]`)?.click();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      customSetsModalState.renamingSetId = "";
+      setCustomSetsModalError("");
+      renderCustomSetsModalBody();
+    }
+  });
+
+  // Floating Bulk Selection Dock Listeners
+  const bulkSingleBtn = document.getElementById("bulk-mode-single-btn");
+  const bulkRangeBtn = document.getElementById("bulk-mode-range-btn");
+  const bulkSelectVisibleBtn = document.getElementById("bulk-select-visible-btn");
+  const bulkClearBtn = document.getElementById("bulk-clear-selection-btn");
+  const bulkDoneBtn = document.getElementById("bulk-done-btn");
+  const bulkTargetSel = document.getElementById("bulk-set-target-select");
+  const bulkAddBtn = document.getElementById("bulk-add-to-set-btn");
+  const bulkKeepCb = document.getElementById("bulk-keep-selected-checkbox");
+  const bulkToggleNewBtn = document.getElementById("bulk-toggle-new-set-btn");
+  const bulkInlineNewWrap = document.getElementById("bulk-inline-new-wrap");
+  const bulkNewInput = document.getElementById("bulk-new-set-name-input");
+  const bulkCreateAddBtn = document.getElementById("bulk-create-and-add-btn");
+
+  bulkSingleBtn?.addEventListener("click", () => {
+    bulkSetSelectState.rangeMode = false;
+    bulkSetSelectState.rangeAnchorKey = "";
+    syncBulkSelectionDomInContainer(bulkSetSelectState.section);
+    updateBulkSetDockUI();
+  });
+
+  bulkRangeBtn?.addEventListener("click", () => {
+    bulkSetSelectState.rangeMode = true;
+    bulkSetSelectState.rangeAnchorKey = "";
+    syncBulkSelectionDomInContainer(bulkSetSelectState.section);
+    updateBulkSetDockUI();
+  });
+
+  bulkSelectVisibleBtn?.addEventListener("click", () => {
+    const section = bulkSetSelectState.section;
+    const container = getBulkSectionContainer(section);
+    if (!container) return;
+    container.querySelectorAll("[data-select-kind][data-select-id]").forEach((el) => {
+      bulkSetSelectState.selectedKeys.add(makeBulkSelectKey(el.dataset.selectKind, el.dataset.selectId));
+    });
+    bulkSetSelectState.rangeAnchorKey = "";
+    syncBulkSelectionDomInContainer(section);
+    updateBulkSetDockUI();
+  });
+
+  bulkClearBtn?.addEventListener("click", () => {
+    bulkSetSelectState.selectedKeys.clear();
+    bulkSetSelectState.rangeAnchorKey = "";
+    syncBulkSelectionDomInContainer(bulkSetSelectState.section);
+    updateBulkSetDockUI();
+  });
+
+  bulkDoneBtn?.addEventListener("click", () => exitBulkSetSelectMode({ rerender: true }));
+
+  bulkTargetSel?.addEventListener("change", updateBulkSetDockUI);
+
+  bulkAddBtn?.addEventListener("click", () => {
+    const section = bulkSetSelectState.section;
+    const setId = bulkTargetSel?.value || "";
+    const target = getSectionSets(section).find((s) => s.id === setId);
+    if (!target || bulkSetSelectState.selectedKeys.size === 0) return;
+    const selectedTotal = bulkSetSelectState.selectedKeys.size;
+    addBulkSelectedToSet(section, setId);
+    if (!bulkKeepCb?.checked) {
+      bulkSetSelectState.selectedKeys.clear();
+      bulkSetSelectState.rangeAnchorKey = "";
+    }
+    refreshViewsAfterSetChange(section);
+    updateBulkSetDockUI();
+    showAppToast?.(`Added ${selectedTotal} ${selectedTotal === 1 ? "item" : "items"} to "${target.name}"`);
+  });
+
+  bulkToggleNewBtn?.addEventListener("click", () => {
+    if (!bulkInlineNewWrap) return;
+    const willShow = bulkInlineNewWrap.classList.contains("hidden");
+    bulkInlineNewWrap.classList.toggle("hidden", !willShow);
+    if (willShow) bulkNewInput?.focus();
+  });
+
+  bulkInlineNewWrap?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".bulk-prefix-chip");
+    if (!chip || !bulkNewInput) return;
+    const prefix = chip.dataset.prefix || "";
+    const nextNum =
+      getSectionSets(bulkSetSelectState.section).filter((s) =>
+        s.name.toLowerCase().startsWith(prefix.trim().toLowerCase())
+      ).length + 1;
+    bulkNewInput.value = `${prefix}${nextNum}`;
+    bulkNewInput.focus();
+    bulkNewInput.setSelectionRange(prefix.length, bulkNewInput.value.length);
+  });
+
+  const handleBulkCreateAndAdd = () => {
+    const section = bulkSetSelectState.section;
+    const res = createSectionSet(section, bulkNewInput?.value || "");
+    if (!res.ok) {
+      showAppToast?.(res.error);
+      bulkNewInput?.focus();
+      return;
+    }
+    if (bulkNewInput) bulkNewInput.value = "";
+    const selectedTotal = bulkSetSelectState.selectedKeys.size;
+    if (selectedTotal > 0) {
+      addBulkSelectedToSet(section, res.set.id);
+      if (!bulkKeepCb?.checked) {
+        bulkSetSelectState.selectedKeys.clear();
+        bulkSetSelectState.rangeAnchorKey = "";
+      }
+    }
+    refreshViewsAfterSetChange(section);
+    updateBulkSetDockUI();
+    if (bulkTargetSel) bulkTargetSel.value = res.set.id;
+    updateBulkSetDockUI();
+    showAppToast?.(
+      selectedTotal > 0
+        ? `Created "${res.set.name}" & added ${selectedTotal} ${selectedTotal === 1 ? "item" : "items"}`
+        : `Created set "${res.set.name}"`
+    );
+  };
+
+  bulkCreateAddBtn?.addEventListener("click", handleBulkCreateAndAdd);
+  bulkNewInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleBulkCreateAndAdd();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && bulkSetSelectState.active) {
+      const customSetsModalEl = document.getElementById("custom-sets-modal");
+      if (customSetsModalEl && !customSetsModalEl.classList.contains("hidden")) {
+        closeCustomSetsModal();
+        return;
+      }
+      if (bulkSetSelectState.rangeAnchorKey) {
+        bulkSetSelectState.rangeAnchorKey = "";
+        syncBulkSelectionDomInContainer(bulkSetSelectState.section);
+        updateBulkSetDockUI();
+      } else {
+        exitBulkSetSelectMode({ rerender: true });
+      }
+    }
+  });
+
+  refreshAllCustomSetsUI();
+  updateBulkSetDockUI();
+}
+
+initCustomSetsBarsAndModal();
+
+
 
 
 

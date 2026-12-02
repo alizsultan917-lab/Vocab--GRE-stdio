@@ -462,6 +462,20 @@
           </div>
         </div>
 
+        <div class="limits-group">
+          <h4 class="limits-group-title">Organization &amp; Custom Sets</h4>
+          <div class="bubbly-toggle-row">
+            <div class="bubbly-toggle-label">
+              <span class="bubbly-toggle-title">Custom Sets Mode</span>
+              <span class="bubbly-toggle-hint">On: lets you create &amp; manage separate sets (e.g. Chapter 1, Week 1) for Words, Difficult, and GRE Pairs, and view each section's sets separately in Reading mode. Off: hides all set controls while keeping saved sets.</span>
+            </div>
+            <label class="switch" for="sets-mode-toggle">
+              <input type="checkbox" id="sets-mode-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+
         <p class="storage-sync-hint">Changes apply immediately to your register below — 0 (off) to 10 each.</p>
       </div>
     </div>
@@ -1179,6 +1193,17 @@
             <input type="text" id="book-input" required placeholder="e.g. The Great Gatsby" list="book-suggestions">
             <datalist id="book-suggestions"></datalist>
           </div>
+
+          <!-- Optional target Set for newly added word (visible when Custom Sets Mode is on) -->
+          <div class="form-group hidden" id="entry-set-form-group">
+            <div class="def-label-row">
+              <label for="entry-target-set-select">Add to Words Set <span class="ai-settings-optional">(optional)</span></label>
+              <button type="button" class="link-btn sets-quick-create-btn" data-set-section="words">+ New Set</button>
+            </div>
+            <select id="entry-target-set-select">
+              <option value="">— No Set (Unassigned) —</option>
+            </select>
+          </div>
         </div>
 
         <!-- RIGHT: definitions + images, each internally scrollable so the
@@ -1282,6 +1307,7 @@
         <span id="entry-count" class="entry-count"></span>
       </div>
     </div>
+    <div id="words-sets-bar" class="section-sets-bar hidden" data-set-section="words" aria-label="Words Sets"></div>
     <div class="visibility-controls-bar" id="table-visibility-bar">
       <span class="visibility-bar-label">Quick Visibility:</span>
       <button type="button" id="table-toggle-defs-btn" class="btn btn-secondary btn-small visibility-pill-btn">👁️ Hide Definitions</button>
@@ -1816,6 +1842,16 @@
           </div>
         </div>
 
+        <div class="form-group hidden" id="pair-set-form-group">
+          <div class="def-label-row">
+            <label for="pair-target-set-select">Add to GRE Pairs Set <span class="ai-settings-optional">(optional)</span></label>
+            <button type="button" class="link-btn sets-quick-create-btn" data-set-section="pairs">+ New Set</button>
+          </div>
+          <select id="pair-target-set-select">
+            <option value="">— No Set (Unassigned) —</option>
+          </select>
+        </div>
+
         <p id="pair-form-error" class="pair-form-error hidden"></p>
         <p id="pair-single-word-hint" class="pair-single-word-hint hidden">Single-word mode active: only one word is entered, so saving will add it as a normal vocabulary word.</p>
 
@@ -1863,6 +1899,8 @@
         <button type="button" class="pair-filter-chip pair-chip-neu" data-pol-filter="Neutral (0)">0 Neutral</button>
         <span class="visibility-bar-hint" id="pair-study-hint">Turn on "Hide Definitions &amp; Nuances" to quiz yourself on tone &amp; pair relationships.</span>
       </div>
+
+      <div id="pairs-sets-bar" class="section-sets-bar hidden" data-set-section="pairs" aria-label="GRE Pairs Sets"></div>
     </div>
 
     <!-- Saved Word Pairs List -->
@@ -1891,6 +1929,8 @@
           <button type="button" class="pair-filter-chip" data-diff-filter="pairs">Word Pairs</button>
         </div>
       </div>
+
+      <div id="difficult-sets-bar" class="section-sets-bar hidden" data-set-section="difficult" aria-label="Difficult Sets"></div>
 
       <div class="export-import-row difficult-export-import-row" id="difficult-export-import-row">
         <button type="button" id="difficult-export-json-btn" class="btn btn-secondary btn-small">Export JSON</button>
@@ -1951,6 +1991,8 @@
           <input type="text" id="reading-search-input" placeholder="Search word, definition, sentence, or nuance…">
         </div>
       </div>
+
+      <div id="reading-sets-bar" class="reading-sets-bar hidden" aria-label="Reading Section Sets"></div>
 
       <div class="visibility-controls-bar" id="reading-visibility-bar">
         <span class="visibility-bar-label">Quick Visibility:</span>
@@ -2177,6 +2219,82 @@
     <div class="modal-actions">
       <button id="yw-playlist-import-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
       <button id="yw-playlist-import-confirm-btn" class="btn btn-primary" type="button">Import</button>
+    </div>
+  </div>
+</div>
+
+<!-- CUSTOM SETS MODAL (Assign items or Create/Rename/Delete sets per section) -->
+<div id="custom-sets-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="custom-sets-modal-title">
+  <div class="modal-content modal-content-compact">
+    <h3 id="custom-sets-modal-title">Manage Sets</h3>
+    <p id="custom-sets-modal-subtitle" class="confirm-prompt-text"></p>
+
+    <div id="custom-sets-assign-wrap" class="custom-sets-assign-wrap hidden">
+      <div id="custom-sets-assign-list" class="custom-sets-assign-list"></div>
+    </div>
+
+    <div id="custom-sets-manage-wrap" class="custom-sets-manage-wrap hidden">
+      <div id="custom-sets-manage-list" class="custom-sets-manage-list"></div>
+    </div>
+
+    <div class="custom-sets-create-box">
+      <label for="custom-set-new-name-input" id="custom-set-new-name-label">Create New Set</label>
+      <div class="custom-sets-preset-chips" id="custom-sets-preset-chips">
+        <button type="button" class="pair-filter-chip" data-set-prefix="Chapter ">+ Chapter</button>
+        <button type="button" class="pair-filter-chip" data-set-prefix="Week ">+ Week</button>
+        <button type="button" class="pair-filter-chip" data-set-prefix="Unit ">+ Unit</button>
+        <button type="button" class="pair-filter-chip" data-set-prefix="List ">+ List</button>
+      </div>
+      <div class="manual-add-row">
+        <input type="text" id="custom-set-new-name-input" placeholder="e.g. Chapter 1, Week 2, High-Yield…" maxlength="80" autocomplete="off">
+        <button type="button" id="custom-set-create-btn" class="btn btn-primary btn-small">Create</button>
+      </div>
+      <p id="custom-sets-modal-error" class="pair-form-error hidden"></p>
+    </div>
+
+    <div class="modal-actions">
+      <button type="button" id="custom-sets-modal-close-btn" class="btn btn-secondary">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- FLOATING BULK SELECTION DOCK FOR CUSTOM SETS -->
+<div id="bulk-set-dock" class="bulk-set-dock hidden" role="region" aria-label="Select items to add to set">
+  <div class="bulk-set-dock-top">
+    <div class="bulk-set-dock-status">
+      <span id="bulk-set-count-badge" class="bulk-set-count-badge">0 selected</span>
+      <div class="bulk-set-mode-group" role="group" aria-label="Selection click behavior">
+        <button type="button" id="bulk-mode-single-btn" class="pair-filter-chip active" title="Click items individually (Shift+Click still selects a range)">👆 Individual</button>
+        <button type="button" id="bulk-mode-range-btn" class="pair-filter-chip" title="Click a Start item, then click an End item to select the entire range">↔ Range</button>
+      </div>
+      <span id="bulk-set-mode-hint" class="bulk-set-mode-hint">Click to select · Shift+Click for range</span>
+    </div>
+    <div class="bulk-set-dock-quick">
+      <button type="button" id="bulk-select-visible-btn" class="btn btn-secondary btn-small">Select All Shown</button>
+      <button type="button" id="bulk-clear-selection-btn" class="btn btn-secondary btn-small">Clear</button>
+      <button type="button" id="bulk-done-btn" class="btn btn-secondary btn-small" title="Exit selection mode">✕ Done</button>
+    </div>
+  </div>
+
+  <div class="bulk-set-dock-actions">
+    <div class="bulk-set-assign-controls">
+      <select id="bulk-set-target-select" aria-label="Choose target set">
+        <option value="">— Choose a Set —</option>
+      </select>
+      <button type="button" id="bulk-add-to-set-btn" class="btn btn-primary btn-small" disabled>Add to Set</button>
+      <label class="bulk-keep-selected-label" title="Keep items selected after adding so you can add the same batch to another set too">
+        <input type="checkbox" id="bulk-keep-selected-checkbox">
+        <span>Keep selected</span>
+      </label>
+    </div>
+    <div class="bulk-set-inline-create">
+      <button type="button" id="bulk-toggle-new-set-btn" class="btn btn-secondary btn-small">+ New Set</button>
+      <div id="bulk-inline-new-wrap" class="bulk-inline-new-wrap hidden">
+        <button type="button" class="pair-filter-chip bulk-prefix-chip" data-prefix="Chapter ">+ Chapter</button>
+        <button type="button" class="pair-filter-chip bulk-prefix-chip" data-prefix="Week ">+ Week</button>
+        <input type="text" id="bulk-new-set-name-input" placeholder="New set name…" maxlength="80" autocomplete="off">
+        <button type="button" id="bulk-create-and-add-btn" class="btn btn-primary btn-small">Create &amp; Add</button>
+      </div>
     </div>
   </div>
 </div>
