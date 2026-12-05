@@ -66,9 +66,18 @@
   const MW_HANDLE_DB_STORE = "handles";
   const MW_HANDLE_KEY = "mapFolder";
   const mwSupportsFileSystemAccess = "showDirectoryPicker" in window;
+  const mwSupportsDirectoryInput =
+    typeof HTMLInputElement !== "undefined" && "webkitdirectory" in document.createElement("input");
+  const MW_ANDROID_FOLDER_LABEL_STORAGE = "vocabRegister_mapAndroidFolderLabel";
 
   let mapDirHandle = null;     // FileSystemDirectoryHandle, once a folder has been picked
   let usingMapDiskStorage = false; // true once that folder's permission is actually confirmed
+  let androidMapFolderLabel = "";
+  try {
+    androidMapFolderLabel = localStorage.getItem(MW_ANDROID_FOLDER_LABEL_STORAGE) || "";
+  } catch {
+    androidMapFolderLabel = "";
+  }
 
   const MW_ACTIVE_STORAGE = "vocabRegister_mapWindowActive";
   const MW_POSITION_STORAGE = "vocabRegister_mapWindowPosition";
@@ -947,6 +956,7 @@
   const uploadStatusEl = document.getElementById("mw-upload-status");
   const chooseFolderBtn = document.getElementById("mw-choose-folder-btn");
   const reconnectFolderBtn = document.getElementById("mw-reconnect-folder-btn");
+  const folderFallbackInput = document.getElementById("mw-folder-fallback-input");
   const folderStatusEl = document.getElementById("mw-folder-status");
   const folderReconnectBanner = document.getElementById("mw-folder-reconnect-banner");
   const reconnectBannerBtn = document.getElementById("mw-reconnect-banner-btn");
@@ -3955,12 +3965,29 @@
     showExportStatus(wantLocal && mwSupportsFileSystemAccess ? "Choose a folder to export to…" : "Exporting…");
     try {
       const bundle = buildMapBundle(activeMapId);
-      const folderResult = wantLocal ? await exportBundleToPickedFolder(activeMapId, bundle) : null;
+      const meta = mapsMeta.find((m) => m.id === activeMapId);
+      let folderResult = null;
+      let downloadedFallbackBoth = false;
+      if (wantLocal) {
+        if (mwSupportsFileSystemAccess) {
+          folderResult = await exportBundleToPickedFolder(activeMapId, bundle);
+        } else {
+          const imgBlob = await readMapImage(activeMapId, meta?.ext);
+          if (imgBlob) {
+            downloadBlob(imgBlob, mapFileName(activeMapId, meta?.ext));
+          }
+          downloadBlob(
+            new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }),
+            mapJsonFileName(activeMapId)
+          );
+          downloadedFallbackBoth = true;
+        }
+      }
       const wroteDrive = wantDrive
         ? await pushMapBundleToDrive(activeMapId, bundle, { withImage: true, folderId: mwDriveExportFolderId })
         : false;
 
-      if (!folderResult && !wroteDrive) {
+      if (!folderResult && !wroteDrive && !downloadedFallbackBoth) {
         downloadBlob(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }), mapJsonFileName(activeMapId));
         const driveFailedNote = wantDrive ? ` Google Drive export failed — check your connection and Drive folder selection.` : "";
         showExportStatus(
@@ -3971,6 +3998,7 @@
       } else {
         const parts = [];
         if (folderResult) parts.push(`image + "${mapJsonFileName(activeMapId)}" saved to "${folderResult.folderName}"`);
+        if (downloadedFallbackBoth) parts.push(`image + "${mapJsonFileName(activeMapId)}" downloaded to save to your SD card / device folder`);
         if (wroteDrive) parts.push(`image + metadata pushed to Google Drive${mwDriveExportFolderName ? ` ("${mwDriveExportFolderName}")` : " (My Drive)"}`);
         showExportStatus(`Exported — ${parts.join(" and ")}.`);
       }
@@ -4674,24 +4702,136 @@
   ---------------------------------------------------------------------- */
   function updateFolderStatusUI() {
     if (folderStatusEl) {
-      folderStatusEl.textContent = usingMapDiskStorage && mapDirHandle
-        ? `Connected — map images are saved to the "${mapDirHandle.name}" folder on your computer.`
-        : mwSupportsFileSystemAccess
-        ? "Not connected — map images are stored in browser storage only. Connect a folder to keep real files on disk."
-        : "Your browser doesn't support connecting a local folder (try Chrome or Edge on desktop) — map images stay in browser storage.";
+      if (usingMapDiskStorage && mapDirHandle) {
+        folderStatusEl.textContent = `Connected — map images are saved to the "${mapDirHandle.name}" folder on your computer.`;
+      } else if (mwSupportsFileSystemAccess) {
+        folderStatusEl.textContent =
+          "Not connected — map images are stored in browser storage only. Connect a folder to keep real files on disk.";
+      } else if (mwSupportsDirectoryInput) {
+        folderStatusEl.textContent = androidMapFolderLabel
+          ? `Linked to SD card / device folder "${androidMapFolderLabel}" — maps saved in browser storage (use Export to save copies to SD card).`
+          : "Connect a folder on your SD card or device storage to load map images & bundles.";
+      } else {
+        folderStatusEl.textContent =
+          "Your browser doesn't support connecting a local folder — map images stay in browser storage.";
+      }
     }
-    if (chooseFolderBtn) chooseFolderBtn.textContent = usingMapDiskStorage ? "🗂️ Change Folder…" : "🗂️ Connect Local Folder…";
-    const needsReconnect = !!(mapDirHandle && !usingMapDiskStorage);
+    if (chooseFolderBtn) {
+      if (!mwSupportsFileSystemAccess && mwSupportsDirectoryInput) {
+        chooseFolderBtn.textContent = androidMapFolderLabel ? "🗂️ Change SD / Folder…" : "🗂️ Connect SD Card / Folder…";
+      } else {
+        chooseFolderBtn.textContent = usingMapDiskStorage ? "🗂️ Change Folder…" : "🗂️ Connect Local Folder…";
+      }
+    }
+    const needsReconnect = !!(mwSupportsFileSystemAccess && mapDirHandle && !usingMapDiskStorage);
     reconnectFolderBtn?.classList.toggle("hidden", !needsReconnect);
     folderReconnectBanner?.classList.toggle("hidden", !needsReconnect);
   }
 
-  // Best-effort, silent reconnect attempt — tried every time the map
-  // window opens (a real click, so the browser will actually honor a
-  // permission re-request off the back of it) so a previously-connected
-  // folder keeps working without a trip to Settings. If the browser still
-  // won't grant it silently, updateFolderStatusUI() surfaces the banner
-  // above the map so reconnecting is one visible click away either way.
+  function pickMapFolderViaInput() {
+    if (!folderFallbackInput) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      folderFallbackInput.value = "";
+      let settled = false;
+      let focusTimer = null;
+
+      const cleanup = () => {
+        folderFallbackInput.removeEventListener("change", onChange);
+        folderFallbackInput.removeEventListener("cancel", onCancel);
+        window.removeEventListener("focus", onFocus);
+        if (focusTimer) clearTimeout(focusTimer);
+      };
+
+      const finish = (files) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(files);
+      };
+
+      const onChange = () => finish(Array.from(folderFallbackInput.files || []));
+      const onCancel = () => finish(null);
+      const onFocus = () => {
+        if (focusTimer) clearTimeout(focusTimer);
+        focusTimer = setTimeout(() => {
+          if (!settled && !(folderFallbackInput.files && folderFallbackInput.files.length)) finish(null);
+        }, 1200);
+      };
+
+      folderFallbackInput.addEventListener("change", onChange, { once: true });
+      folderFallbackInput.addEventListener("cancel", onCancel, { once: true });
+      window.addEventListener("focus", onFocus, { once: true });
+      folderFallbackInput.click();
+    });
+  }
+
+  async function chooseAndroidMapFolder() {
+    const files = await pickMapFolderViaInput();
+    if (!files) return;
+
+    const firstRel = files[0]?.webkitRelativePath || "";
+    const inferredLabel = firstRel.includes("/") ? firstRel.split("/")[0] : "";
+    const folderLabel = inferredLabel || "SD Card / Maps Folder";
+
+    const jsonByStem = new Map();
+    const imageFiles = [];
+    for (const f of files) {
+      if (/\.json$/i.test(f.name)) {
+        const stem = f.name.replace(/\.json$/i, "");
+        try {
+          const parsed = JSON.parse(await f.text());
+          if (parsed && typeof parsed === "object") jsonByStem.set(stem, parsed);
+        } catch {
+          // ignore non-map JSON
+        }
+      } else if (MW_IMAGE_EXT_RE.test(f.name) || (f.type && f.type.startsWith("image/"))) {
+        imageFiles.push(f);
+      }
+    }
+
+    let importedCount = 0;
+    for (const imgFile of imageFiles) {
+      const m = MW_IMAGE_EXT_RE.exec(imgFile.name);
+      const id = m ? imgFile.name.slice(0, -m[0].length) : imgFile.name.replace(/\.[^.]+$/, "") || `map-${Date.now()}`;
+      const ext = m ? m[1].toLowerCase() : extFromFile(imgFile);
+      await idbSetImage(id, imgFile);
+      const bundle = jsonByStem.get(id);
+      if (bundle) applyMapBundle(id, bundle);
+      const label = (bundle && bundle.label) || id;
+      const existingMeta = mapsMeta.find((x) => x.id === id);
+      if (existingMeta) {
+        existingMeta.ext = ext;
+        existingMeta.label = label;
+      } else {
+        mapsMeta.push({ id, ext, label });
+      }
+      importedCount += 1;
+    }
+
+    mapsMeta.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+    saveMapsMeta();
+    populateRegionSelect();
+    if (!activeMapId && mapsMeta.length) {
+      await setActiveMap(mapsMeta[0].id);
+    } else if (activeMapId) {
+      await setActiveMap(activeMapId);
+    }
+
+    androidMapFolderLabel = folderLabel;
+    try {
+      localStorage.setItem(MW_ANDROID_FOLDER_LABEL_STORAGE, folderLabel);
+    } catch {
+      // non-fatal
+    }
+    updateFolderStatusUI();
+    showUploadStatus(
+      importedCount
+        ? `Linked "${folderLabel}" — loaded ${importedCount} map${importedCount === 1 ? "" : "s"} from your folder.`
+        : `Linked "${folderLabel}"! Upload maps here or save copies back to your SD card via Export.`
+    );
+  }
+
+  // Best-effort, silent reconnect attempt
   async function maybeAutoReconnectFolder() {
     if (!mwSupportsFileSystemAccess || !mapDirHandle || usingMapDiskStorage) return;
     try {
@@ -4709,6 +4849,10 @@
 
   async function chooseMapFolder() {
     if (!mwSupportsFileSystemAccess) {
+      if (mwSupportsDirectoryInput) {
+        await chooseAndroidMapFolder();
+        return;
+      }
       updateFolderStatusUI();
       return;
     }
@@ -4724,10 +4868,6 @@
       await idbSetMapFolderHandle(handle);
       updateFolderStatusUI();
 
-      // Copy every map already stored in IndexedDB/localStorage into the
-      // newly chosen folder — image AND its `<mapId>.json` sidecar — so
-      // nothing already uploaded or edited is left behind, and the folder
-      // becomes a genuinely complete, portable copy from this point on.
       let migrated = 0;
       for (const m of mapsMeta) {
         try {
@@ -4746,8 +4886,6 @@
           console.warn(`Map Window: couldn't migrate map "${m.id}" into the new folder:`, err);
         }
       }
-      // Folder is now the source of truth — rebuild mapsMeta by scanning
-      // it (Feature 1), rather than trusting the in-memory list above.
       await refreshMapsMetaFromFolder();
       showUploadStatus(`Connected! Map images now save to the "${handle.name}" folder${migrated ? ` (${migrated} existing map${migrated === 1 ? "" : "s"} copied over)` : ""}.`);
     } catch (err) {
@@ -4771,7 +4909,10 @@
   }
 
   async function tryRestoreMapFolder() {
-    if (!mwSupportsFileSystemAccess) return;
+    if (!mwSupportsFileSystemAccess) {
+      updateFolderStatusUI();
+      return;
+    }
     const handle = await idbGetMapFolderHandle();
     if (!handle) {
       updateFolderStatusUI();

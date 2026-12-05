@@ -34,54 +34,69 @@
 "use strict";
 
 const WFS_DB_NAME = "litVocabWallpaperFS";
-const WFS_DB_VERSION = 1;
+const WFS_DB_VERSION = 2;
 const WFS_STORE = "handles";
+const WFS_CACHE_STORE = "cachedFiles";
 const WFS_HANDLE_KEY = "wallpaperFolder";
+const WFS_CACHED_ENTRIES_KEY = "fallbackFolderFiles";
 
 // localStorage: filename + folder label ONLY — never binary image data.
 const WFS_META_STORAGE = "litVocabWallpaperFolderMeta";
 
 const WFS_THUMB_MAX = 320;   // px, long edge of grid-preview thumbnails
 const WFS_CACHE_LIMIT = 6;   // max decoded object URLs held at once (thumbs + full mixed)
+const WFS_FALLBACK_MAX_SAVED = 60; // cap stored blobs for Android/fallback reload persistence
 const WFS_IMAGE_EXT = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
 
 const supportsFileSystemAccess = "showDirectoryPicker" in window;
 
+function isImageFile(file) {
+  if (!file) return false;
+  if (WFS_IMAGE_EXT.test(file.name || "")) return true;
+  return typeof file.type === "string" && file.type.startsWith("image/");
+}
+
 // ---- tiny IndexedDB helper ----------------------------------------------
-// Only ever stores the ONE FileSystemDirectoryHandle under WFS_HANDLE_KEY.
+// Stores the FileSystemDirectoryHandle (WFS_STORE) and, on mobile/Android
+// browsers without showDirectoryPicker(), caches the picked folder's image
+// blobs (WFS_CACHE_STORE) so connected SD card folders survive reloads.
 function openHandleDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(WFS_DB_NAME, WFS_DB_VERSION);
-    req.onupgradeneeded = () => req.result.createObjectStore(WFS_STORE);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(WFS_STORE)) db.createObjectStore(WFS_STORE);
+      if (!db.objectStoreNames.contains(WFS_CACHE_STORE)) db.createObjectStore(WFS_CACHE_STORE);
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-async function idbGet(key) {
+async function idbGetFrom(storeName, key) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
-    const req = db.transaction(WFS_STORE, "readonly").objectStore(WFS_STORE).get(key);
+    const req = db.transaction(storeName, "readonly").objectStore(storeName).get(key);
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = () => reject(req.error);
   });
 }
 
-async function idbSet(key, value) {
+async function idbSetIn(storeName, key, value) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(WFS_STORE, "readwrite");
-    tx.objectStore(WFS_STORE).put(value, key);
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).put(value, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 }
 
-async function idbDelete(key) {
+async function idbDeleteFrom(storeName, key) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(WFS_STORE, "readwrite");
-    tx.objectStore(WFS_STORE).delete(key);
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -134,12 +149,13 @@ class WallpaperFolderService {
     this.entries = [];          // [{ name, handle }] or [{ name, file }] (fallback mode)
   }
 
-  // Opens the native folder picker, or — on browsers without the API —
-  // triggers the caller-supplied fallback <input type="file" webkitdirectory>.
+  // Opens the native folder picker, or — on Android / browsers without
+  // showDirectoryPicker() — triggers <input type="file" webkitdirectory directory multiple>
+  // so SD card & local folders can be connected seamlessly.
   async chooseFolder(fallbackInput) {
     if (supportsFileSystemAccess) {
       this.dirHandle = await window.showDirectoryPicker({ id: "wallpapers", mode: "read" });
-      await idbSet(WFS_HANDLE_KEY, this.dirHandle);
+      await idbSetIn(WFS_STORE, WFS_HANDLE_KEY, this.dirHandle);
       setFolderLabel(this.dirHandle.name);
       return this.scan();
     }
@@ -147,28 +163,72 @@ class WallpaperFolderService {
       throw new Error("This browser has no File System Access API — pass a fallback <input webkitdirectory> element.");
     }
     return new Promise((resolve, reject) => {
-      fallbackInput.value = "";
-      fallbackInput.onchange = () => {
-        const files = Array.from(fallbackInput.files || []).filter((f) => WFS_IMAGE_EXT.test(f.name));
-        if (!files.length) { reject(new Error("No images found in that folder.")); return; }
-        const folderName = files[0].webkitRelativePath?.split("/")[0] || "Selected folder";
+      let settled = false;
+      const cleanup = () => {
+        fallbackInput.removeEventListener("change", onChange);
+        fallbackInput.removeEventListener("cancel", onCancel);
+        window.removeEventListener("focus", onFocus);
+      };
+      const onCancel = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(Object.assign(new Error("Folder selection cancelled."), { name: "AbortError" }));
+      };
+      const onFocus = () => {
+        setTimeout(() => {
+          if (!settled && !(fallbackInput.files && fallbackInput.files.length)) {
+            onCancel();
+          }
+        }, 1200);
+      };
+      const onChange = async () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const files = Array.from(fallbackInput.files || [])
+          .filter(isImageFile)
+          .sort((a, b) => a.name.localeCompare(b.name));
+        if (!files.length) {
+          reject(new Error("No images found in that folder."));
+          return;
+        }
+        const rel = files[0].webkitRelativePath || "";
+        const folderName = rel.includes("/") ? rel.split("/")[0] : "SD Card / Device Folder";
         setFolderLabel(folderName);
         this.entries = files.map((f) => ({ name: f.name, file: f }));
+        try {
+          const toCache = this.entries.slice(0, WFS_FALLBACK_MAX_SAVED).map((e) => ({ name: e.name, file: e.file }));
+          await idbSetIn(WFS_CACHE_STORE, WFS_CACHED_ENTRIES_KEY, toCache);
+        } catch {
+          // Non-fatal: in-memory entries still work for this session
+        }
         resolve(this.entries);
       };
+      fallbackInput.value = "";
+      fallbackInput.addEventListener("change", onChange, { once: true });
+      fallbackInput.addEventListener("cancel", onCancel, { once: true });
+      window.addEventListener("focus", onFocus, { once: true });
       fallbackInput.click();
     });
   }
 
-  // Re-attaches to the last-used folder on page load. Always re-requests
-  // permission — browsers never silently trust a stored grant across
-  // sessions, even though the handle itself persists fine in IndexedDB.
-  // Returns null (rather than throwing) if there's nothing to restore or
-  // permission is denied, so callers can treat it as "just show the
-  // normal empty-state UI" without a try/catch.
+  // Re-attaches to the last-used folder on page load (handles both desktop
+  // FileSystemDirectoryHandle and Android/fallback IndexedDB-cached SD card folder).
   async restoreFolder() {
-    if (!supportsFileSystemAccess) return null; // fallback mode has no reusable handle
-    const handle = await idbGet(WFS_HANDLE_KEY);
+    if (!supportsFileSystemAccess) {
+      try {
+        const cached = await idbGetFrom(WFS_CACHE_STORE, WFS_CACHED_ENTRIES_KEY);
+        if (Array.isArray(cached) && cached.length) {
+          this.entries = cached.filter((e) => e && e.name && e.file);
+          return this.entries.length ? this.entries : null;
+        }
+      } catch {
+        // non-fatal
+      }
+      return null;
+    }
+    const handle = await idbGetFrom(WFS_STORE, WFS_HANDLE_KEY);
     if (!handle) return null;
     try {
       let perm = await handle.queryPermission({ mode: "read" });
@@ -185,7 +245,12 @@ class WallpaperFolderService {
     this.dirHandle = null;
     this.entries = [];
     clearWallpaperFolderCache();
-    await idbDelete(WFS_HANDLE_KEY);
+    await idbDeleteFrom(WFS_STORE, WFS_HANDLE_KEY);
+    try {
+      await idbDeleteFrom(WFS_CACHE_STORE, WFS_CACHED_ENTRIES_KEY);
+    } catch {
+      // non-fatal
+    }
     writeMeta({ selectedName: null, folderLabel: null });
   }
 

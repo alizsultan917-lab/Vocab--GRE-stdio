@@ -739,7 +739,7 @@
             </div>
           </div>
           <input type="file" id="wallpaper-file-input" accept="image/*" class="hidden">
-          <input type="file" id="wallpaper-folder-fallback-input" webkitdirectory multiple class="hidden">
+          <input type="file" id="wallpaper-folder-fallback-input" webkitdirectory directory multiple class="hidden">
           <p id="wallpaper-status" class="storage-sync-hint">Default background — no wallpaper set.</p>
           <p id="wallpaper-folder-status" class="storage-sync-hint hidden"></p>
           <div id="wallpaper-folder-grid" class="wallpaper-folder-grid hidden" aria-label="Wallpaper folder photos"></div>
@@ -886,7 +886,9 @@
         <div class="storage-panel-actions">
           <button type="button" id="choose-folder-btn" class="btn btn-secondary btn-small hidden">Choose Folder</button>
           <button type="button" id="reconnect-folder-btn" class="btn btn-secondary btn-small hidden">Reconnect Folder</button>
+          <button type="button" id="save-to-sd-btn" class="btn btn-secondary btn-small hidden" title="Save vocab-entries.json copy so you can keep your SD card / device folder up to date">Save Copy to SD Card</button>
         </div>
+        <input type="file" id="vocab-folder-fallback-input" webkitdirectory directory multiple class="hidden">
 
         <hr class="storage-divider">
 
@@ -926,6 +928,7 @@
         <div class="storage-panel-actions">
           <button type="button" id="choose-backup-folder-btn" class="btn btn-secondary btn-small">Choose Backup Folder</button>
         </div>
+        <input type="file" id="backup-folder-fallback-input" webkitdirectory directory multiple class="hidden">
 
         <label class="storage-sync-hint" for="auto-backup-frequency-select">Frequency</label>
         <select id="auto-backup-frequency-select"></select>
@@ -1986,9 +1989,13 @@
             <option value="">— All Books —</option>
           </select>
         </div>
+        <div class="filter-field filter-field-narrow" id="reading-page-filter-wrap">
+          <label for="reading-page-filter">Page</label>
+          <input type="text" id="reading-page-filter" inputmode="numeric" placeholder="Any" title="Enter a page number or range (e.g. 42 or 10-25)">
+        </div>
         <div class="filter-field filter-field-grow">
           <label for="reading-search-input">Search</label>
-          <input type="text" id="reading-search-input" placeholder="Search word, definition, sentence, or nuance…">
+          <input type="text" id="reading-search-input" placeholder="Search word, page no, definition, sentence, or nuance…">
         </div>
       </div>
 
@@ -2534,6 +2541,7 @@
         <button type="button" id="mw-choose-folder-btn" class="btn btn-secondary btn-small">🗂️ Connect Local Folder…</button>
         <button type="button" id="mw-reconnect-folder-btn" class="btn btn-secondary btn-small hidden">🔌 Reconnect Folder</button>
       </div>
+      <input type="file" id="mw-folder-fallback-input" webkitdirectory directory multiple class="hidden">
       <p id="mw-folder-status" class="storage-sync-hint">Not connected — map images are stored in browser storage only.</p>
 
       <button type="button" id="mw-save-image-btn" class="btn btn-secondary btn-small" disabled>💾 Save Map Image (bakes in markers/paths/symbols)</button>

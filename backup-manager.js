@@ -80,11 +80,16 @@
      those.
   ----------------------------------------------------------------------- */
   const BACKUP_DB_NAME = "litVocabBackupFS";
-  const BACKUP_DB_VERSION = 1;
+  const BACKUP_DB_VERSION = 2;
   const BACKUP_DB_STORE = "handles";
+  const BACKUP_SNAPSHOTS_STORE = "fallbackBackups";
   const HANDLE_DB_KEY_BACKUP = "vocabBackupFolder";
+  const AUTO_BACKUP_ANDROID_FOLDER_CONNECTED_STORAGE = "litVocabAutoBackupAndroidFolder";
 
   const supportsFileSystemAccess = "showDirectoryPicker" in window;
+  const supportsDirectoryInput =
+    typeof HTMLInputElement !== "undefined" && "webkitdirectory" in document.createElement("input");
+  const supportsAnyBackupFolder = supportsFileSystemAccess || supportsDirectoryInput;
 
   /* -----------------------------------------------------------------------
      PERMISSION STATES — single source of truth for what the backup
@@ -226,7 +231,15 @@
   function openBackupHandleDB() {
     return new Promise((resolve, reject) => {
       const req = indexedDB.open(BACKUP_DB_NAME, BACKUP_DB_VERSION);
-      req.onupgradeneeded = () => req.result.createObjectStore(BACKUP_DB_STORE);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(BACKUP_DB_STORE)) {
+          db.createObjectStore(BACKUP_DB_STORE);
+        }
+        if (!db.objectStoreNames.contains(BACKUP_SNAPSHOTS_STORE)) {
+          db.createObjectStore(BACKUP_SNAPSHOTS_STORE);
+        }
+      };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
@@ -256,6 +269,48 @@
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+  }
+
+  async function backupSnapshotSave(name, text, timestampMs) {
+    const db = await openBackupHandleDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BACKUP_SNAPSHOTS_STORE, "readwrite");
+      tx.objectStore(BACKUP_SNAPSHOTS_STORE).put({ name, text, timestampMs }, name);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  async function backupSnapshotListNames() {
+    const db = await openBackupHandleDB();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(BACKUP_SNAPSHOTS_STORE, "readonly").objectStore(BACKUP_SNAPSHOTS_STORE).getAllKeys();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function backupSnapshotDelete(name) {
+    const db = await openBackupHandleDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BACKUP_SNAPSHOTS_STORE, "readwrite");
+      tx.objectStore(BACKUP_SNAPSHOTS_STORE).delete(name);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  function triggerBackupFileDownload(filename, serialized) {
+    try {
+      const blob = new Blob([serialized], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      console.warn("BackupManager: couldn't download backup file:", err);
+    }
   }
 
   /* -----------------------------------------------------------------------
@@ -524,8 +579,15 @@
   // a SILENT queryPermission check only — never requestPermission).
   // Safe to call at any time, including from automatic paths.
   async function refreshPermissionStateSilently() {
-    if (!supportsFileSystemAccess) {
+    if (!supportsAnyBackupFolder) {
       state.permissionState = BACKUP_PERMISSION_STATES.UNSUPPORTED;
+      return state.permissionState;
+    }
+    if (!supportsFileSystemAccess) {
+      const androidConnected = readBool(AUTO_BACKUP_ANDROID_FOLDER_CONNECTED_STORAGE, false);
+      state.permissionState = androidConnected && getBackupFolderLabel()
+        ? BACKUP_PERMISSION_STATES.CONNECTED
+        : BACKUP_PERMISSION_STATES.DISCONNECTED;
       return state.permissionState;
     }
     if (!state.backupFolderHandle) {
@@ -544,31 +606,79 @@
     return state.permissionState;
   }
 
+  function pickBackupFolderViaInput() {
+    const inputEl = document.getElementById("backup-folder-fallback-input");
+    if (!inputEl) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      inputEl.value = "";
+      let settled = false;
+      let focusTimer = null;
+
+      const cleanup = () => {
+        inputEl.removeEventListener("change", onChange);
+        inputEl.removeEventListener("cancel", onCancel);
+        window.removeEventListener("focus", onFocus);
+        if (focusTimer) clearTimeout(focusTimer);
+      };
+
+      const finish = (files) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(files);
+      };
+
+      const onChange = () => finish(Array.from(inputEl.files || []));
+      const onCancel = () => finish(null);
+      const onFocus = () => {
+        if (focusTimer) clearTimeout(focusTimer);
+        focusTimer = setTimeout(() => {
+          if (!settled && !(inputEl.files && inputEl.files.length)) finish(null);
+        }, 1200);
+      };
+
+      inputEl.addEventListener("change", onChange, { once: true });
+      inputEl.addEventListener("cancel", onCancel, { once: true });
+      window.addEventListener("focus", onFocus, { once: true });
+      inputEl.click();
+    });
+  }
+
   /* -----------------------------------------------------------------------
      chooseBackupFolder()
      USER-TRIGGERED ONLY. Opens the native folder picker, confirms
-     read/write permission (a real prompt is expected and fine here — this
-     call only ever happens as the direct result of a click), then:
-       1. Stores the directory handle internally.
-       2. Persists it to the dedicated backup IndexedDB
-          (BACKUP_DB_NAME / HANDLE_DB_KEY_BACKUP — never touches
-          script.js's HANDLE_DB_NAME, wallpaper-folder-service.js's
-          WFS_DB_NAME, or youtube-playlist-folder-service.js's
-          YPF_DB_NAME).
-       3. Verifies read/write permission (requestPermission above).
-       4. Updates BackupManager status (permissionState + folder label).
-     Also serves as "change backup folder": calling this again with a
-     folder already connected simply replaces the in-memory/IndexedDB
-     handle — it never deletes anything in the previously-chosen folder,
-     never touches the app's primary storage folder, and any backups
-     already written to the old folder are left exactly as they are.
-     Returns { label } on success, or null if the person cancelled the
-     picker (AbortError) or permission wasn't granted.
+     read/write permission (or SD card webkitdirectory fallback on Android).
   ----------------------------------------------------------------------- */
   async function chooseBackupFolder() {
-    if (!supportsFileSystemAccess) {
+    if (!supportsAnyBackupFolder) {
       state.permissionState = BACKUP_PERMISSION_STATES.UNSUPPORTED;
       return null;
+    }
+    if (!supportsFileSystemAccess) {
+      const files = await pickBackupFolderViaInput();
+      if (!files) return null; // user cancelled
+
+      const firstRel = files[0]?.webkitRelativePath || "";
+      const inferredLabel = firstRel.includes("/") ? firstRel.split("/")[0] : "";
+      const folderLabel = inferredLabel || "SD Card / Backup Folder";
+
+      // Import any existing vocabulary-backup-*.json snapshots seen in that folder
+      for (const f of files) {
+        const parsedName = parseBackupFilename(f.name);
+        if (!parsedName) continue;
+        try {
+          const text = await f.text();
+          await backupSnapshotSave(f.name, text, parsedName.timestampMs);
+        } catch {
+          // ignore unreadable snapshot
+        }
+      }
+
+      setBackupFolderLabel(folderLabel);
+      writeString(AUTO_BACKUP_ANDROID_FOLDER_CONNECTED_STORAGE, "true");
+      state.permissionState = BACKUP_PERMISSION_STATES.CONNECTED;
+      updateBackupUI();
+      return { label: folderLabel };
     }
     let handle;
     try {
@@ -618,15 +728,12 @@
 
   /* -----------------------------------------------------------------------
      reconnectBackupFolder()
-     USER-TRIGGERED ONLY. For the "permission-required" state: the handle
-     was already restored from IndexedDB (see restoreBackupFolderHandle
-     below) but the browser hasn't re-confirmed permission for this
-     session. Re-requesting permission on an *already-known* handle avoids
-     making the person re-browse to the same folder just to re-grant
-     access. Must only ever be wired to a click — never called
-     automatically.
+     USER-TRIGGERED ONLY.
   ----------------------------------------------------------------------- */
   async function reconnectBackupFolder() {
+    if (!supportsFileSystemAccess && supportsDirectoryInput) {
+      return !!(await chooseBackupFolder());
+    }
     if (!state.backupFolderHandle) return false;
     const granted = await requestBackupPermission(state.backupFolderHandle);
     if (granted === "granted") {
@@ -641,24 +748,15 @@
 
   /* -----------------------------------------------------------------------
      restoreBackupFolderHandle()
-     Called from initialize() (i.e. automatically, on every page load).
-     SILENT ONLY:
-       1. Retrieve the saved handle from IndexedDB.
-       2. Restore it internally if present.
-       3. Check permission with queryPermission() ONLY — never
-          requestPermission() — so this can never pop an unexpected
-          browser dialog during ordinary app startup.
-       4. Never triggers a permission prompt itself; if permission isn't
-          already granted, the resulting state is "permission-required"
-          and a later, user-triggered reconnectBackupFolder() call is
-          what actually asks.
-     Never throws — worst case there's nothing to restore, or the folder
-     is gone, and permissionState ends up "disconnected"/"unavailable".
   ----------------------------------------------------------------------- */
   async function restoreBackupFolderHandle() {
-    if (!supportsFileSystemAccess) {
+    if (!supportsAnyBackupFolder) {
       state.permissionState = BACKUP_PERMISSION_STATES.UNSUPPORTED;
       return null;
+    }
+    if (!supportsFileSystemAccess) {
+      await refreshPermissionStateSilently();
+      return getStatus();
     }
     let handle = null;
     try {
@@ -678,27 +776,18 @@
 
   /* -----------------------------------------------------------------------
      forgetBackupFolder()
-     USER-TRIGGERED. Clears this feature's own handle/label/IndexedDB
-     entry only. Deliberately does NOT touch anything written into the
-     folder on disk — existing backup files are left exactly where they
-     are; only this app's *reference* to the folder is removed. Also
-     never touches script.js's primary-storage handle, wallpaper folder,
-     YouTube playlist folder, or Google Drive connection — all live in
-     entirely separate IndexedDB databases/localStorage keys.
   ----------------------------------------------------------------------- */
   async function forgetBackupFolder() {
     state.backupFolderHandle = null;
-    state.permissionState = supportsFileSystemAccess
+    try { localStorage.removeItem(AUTO_BACKUP_ANDROID_FOLDER_CONNECTED_STORAGE); } catch { /* non-fatal */ }
+    state.permissionState = supportsAnyBackupFolder
       ? BACKUP_PERMISSION_STATES.DISCONNECTED
       : BACKUP_PERMISSION_STATES.UNSUPPORTED;
     setBackupFolderLabel(null);
     try {
       await backupIdbDelete(HANDLE_DB_KEY_BACKUP);
     } catch (err) {
-      // non-fatal — worst case a stale handle sits in IndexedDB and the
-      // next restoreBackupFolderHandle() attempt just fails its
-      // permission check, same convention as
-      // youtube-playlist-folder-service.js's disconnect().
+      // non-fatal
     }
     updateBackupUI();
   }
@@ -851,22 +940,24 @@
 
     try {
       // 1. Check support.
-      if (!supportsFileSystemAccess) {
+      if (!supportsAnyBackupFolder) {
         return finish({ status: "failed", code: "unsupported" });
       }
 
-      // 2. Check folder.
-      if (!state.backupFolderHandle) {
-        return finish({ status: "failed", code: "no-folder" });
-      }
-
-      // 3. Check permission — SILENT only (query, never request). If the
-      // folder was disconnected/moved/permission-revoked since it was
-      // last confirmed, this call must fail cleanly rather than pop a
-      // permission dialog out of an automatic backup tick.
-      await refreshPermissionStateSilently();
-      if (state.permissionState !== BACKUP_PERMISSION_STATES.CONNECTED) {
-        return finish({ status: "failed", code: state.permissionState }); // "permission-required" | "unavailable"
+      // 2. Check folder (on File System Access browsers; Android fallback may also run connected SD mode or manual).
+      if (supportsFileSystemAccess) {
+        if (!state.backupFolderHandle) {
+          return finish({ status: "failed", code: "no-folder" });
+        }
+        await refreshPermissionStateSilently();
+        if (state.permissionState !== BACKUP_PERMISSION_STATES.CONNECTED) {
+          return finish({ status: "failed", code: state.permissionState });
+        }
+      } else {
+        await refreshPermissionStateSilently();
+        if (state.permissionState !== BACKUP_PERMISSION_STATES.CONNECTED && reason !== "manual") {
+          return finish({ status: "failed", code: "no-folder" });
+        }
       }
 
       // Data access via the clean integration API only — never a second
@@ -875,11 +966,7 @@
         return finish({ status: "failed", code: "no-data-api" });
       }
 
-      // 5. Snapshot entries. Deep-cloned via JSON round-trip: entries are
-      // plain, JSON-serializable data (see the STATE shape documented in
-      // script.js), so this is a cheap, safe way to guarantee the
-      // in-progress serialize/write below can never be mutated out from
-      // under it by a concurrent edit elsewhere in the app.
+      // 5. Snapshot entries. Deep-cloned via JSON round-trip.
       let snapshot;
       try {
         snapshot = JSON.parse(JSON.stringify(state.api.getEntries()));
@@ -893,12 +980,6 @@
         return finish({ status: "failed", code: "invalid-data", error: validation.reason });
       }
 
-      // EMPTY DATA — automatic backups skip safely and must NOT update
-      // the last-successful-backup timestamp. Manual and
-      // safety-before-restore backups still proceed even with zero
-      // entries (a manual click is an explicit request; a
-      // safety-before-restore snapshot legitimately may be of an
-      // already-empty register right before a restore repopulates it).
       if (reason === "automatic" && snapshot.length === 0) {
         return finish({ status: "skipped", code: "empty-data" });
       }
@@ -913,38 +994,38 @@
         return finish({ status: "failed", code: "serialize-failed", error: err });
       }
 
-      // 8/9/10. Create timestamped file, write, close.
-      let fileHandle;
-      let writable;
-      try {
-        fileHandle = await reserveUniqueBackupFileHandle(state.backupFolderHandle, now);
-        writable = await fileHandle.createWritable();
-        await writable.write(serialized);
-        await writable.close();
-      } catch (err) {
-        // Failure: do not modify vocabulary data (nothing here ever does),
-        // do not mark success, keep dataChangedSinceBackup as-is, allow
-        // retry on the next tick/click.
-        try { await writable?.abort?.(); } catch (abortErr) { /* best effort */ }
-        return finish({ status: "failed", code: "write-failed", error: err });
+      let savedFilename = `${BACKUP_FILENAME_PREFIX}${formatBackupFilenameTimestamp(now)}${BACKUP_FILENAME_EXT}`;
+      if (supportsFileSystemAccess) {
+        // 8/9/10. Create timestamped file, write, close.
+        let fileHandle;
+        let writable;
+        try {
+          fileHandle = await reserveUniqueBackupFileHandle(state.backupFolderHandle, now);
+          savedFilename = fileHandle.name;
+          writable = await fileHandle.createWritable();
+          await writable.write(serialized);
+          await writable.close();
+        } catch (err) {
+          try { await writable?.abort?.(); } catch (abortErr) { /* best effort */ }
+          return finish({ status: "failed", code: "write-failed", error: err });
+        }
+      } else {
+        // Android / fallback mode: persist snapshot to IndexedDB, and on manual click
+        // download the .json file so the user can save it straight to their SD card.
+        try {
+          await backupSnapshotSave(savedFilename, serialized, now.getTime());
+          if (reason === "manual") {
+            triggerBackupFileDownload(savedFilename, serialized);
+          }
+        } catch (err) {
+          return finish({ status: "failed", code: "write-failed", error: err });
+        }
       }
 
       // 11. Mark success ONLY after the write has fully completed.
       setLastSuccessfulBackup(now.getTime(), snapshot.length);
-      // Resetting the "changed since last backup" flag is appropriate
-      // here precisely because this backup did capture a real, current
-      // snapshot of the entries — true for all three reasons once a
-      // write actually succeeds (the "only if appropriate" case that
-      // does NOT reset it is the empty-data skip above, which returns
-      // before reaching this line).
       setDataChangedSinceBackup(false);
 
-      // 4. Run cleanup — strictly AFTER the new backup is written and
-      // marked successful, never before (see cleanupOldBackups()'s own
-      // doc comment for why the order matters: a cleanup failure must
-      // never be allowed to turn this createBackup() call into a
-      // "failed" result, and a *new* backup must never be at risk of
-      // being deleted by a cleanup pass that ran before it existed).
       try {
         await cleanupOldBackups();
       } catch (err) {
@@ -953,7 +1034,7 @@
 
       return finish({
         status: "success",
-        filename: fileHandle.name,
+        filename: savedFilename,
         entryCount: snapshot.length,
         timestamp: now.getTime(),
       });
@@ -1057,44 +1138,57 @@
       return { status: "skipped", code: "unlimited" };
     }
 
-    if (!supportsFileSystemAccess || !state.backupFolderHandle) {
+    if (!supportsFileSystemAccess) {
+      if (!supportsDirectoryInput) return { status: "skipped", code: "no-folder" };
+      const keys = await backupSnapshotListNames();
+      const candidates = keys
+        .map((name) => {
+          const parsed = parseBackupFilename(name);
+          return parsed ? { name, timestampMs: parsed.timestampMs, suffix: parsed.suffix } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => (b.timestampMs !== a.timestampMs ? b.timestampMs - a.timestampMs : b.suffix - a.suffix));
+      const toDelete = candidates.slice(keepCount);
+      for (const item of toDelete) {
+        try {
+          await backupSnapshotDelete(item.name);
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        status: "success",
+        deletedCount: toDelete.length,
+        keptCount: candidates.length - toDelete.length,
+      };
+    }
+
+    if (!state.backupFolderHandle) {
       return { status: "skipped", code: "no-folder" };
     }
 
-    // SILENT permission check only — cleanup always runs automatically
-    // right after a backup write, never as the direct result of a click,
-    // so (same rule as everywhere else in this file) it must never be
-    // able to pop a browser permission dialog.
     await refreshPermissionStateSilently();
     if (state.permissionState !== BACKUP_PERMISSION_STATES.CONNECTED) {
       return { status: "failed", code: state.permissionState };
     }
 
-    // 1. Scan backup folder / 2. Identify valid backups / 3. Extract
-    // timestamps. Every entry is checked against parseBackupFilename()
-    // — this is the ONLY place cleanup decides whether a file is "ours";
-    // directories and any non-matching file (an unrelated document the
-    // user happens to keep in this same folder, a backup from a
-    // different app, anything) are skipped and never touched.
     const candidates = [];
     try {
       for await (const [name, handle] of state.backupFolderHandle.entries()) {
-        if (handle.kind !== "file") continue; // never descend into or touch subfolders
+        if (handle.kind !== "file") continue;
         const parsed = parseBackupFilename(name);
-        if (!parsed) continue; // strict match only
+        if (!parsed) continue;
         candidates.push({ name, handle, timestampMs: parsed.timestampMs, suffix: parsed.suffix });
       }
     } catch (err) {
       return { status: "failed", code: "scan-failed", error: err };
     }
 
-    // 4. Sort newest to oldest.
     candidates.sort((a, b) => {
       if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
       return b.suffix - a.suffix;
     });
 
-    // 5. Keep the configured number / 6. Delete only the excess.
     const toDelete = candidates.slice(keepCount);
     if (toDelete.length === 0) {
       return { status: "success", deletedCount: 0, keptCount: candidates.length };
@@ -1104,20 +1198,9 @@
     const errors = [];
     for (const file of toDelete) {
       try {
-        // removeEntry() by exact name on the backup folder handle itself
-        // — the same handle everything else in this file already treats
-        // as the single, exclusive backup destination. Nothing here ever
-        // touches script.js's primary storage folder, the wallpaper
-        // folder, or the YouTube playlist folder — those live behind
-        // entirely separate handles this function never receives.
         await state.backupFolderHandle.removeEntry(file.name);
         deletedCount += 1;
       } catch (err) {
-        // One deletion failing (permissions changed mid-loop, file was
-        // already removed by something else, etc.) must never abort the
-        // rest of the cleanup pass, and — per the try/catch around this
-        // function's only call site — must never propagate up into
-        // createBackup()'s own result either.
         errors.push({ name: file.name, error: err });
       }
     }
@@ -1321,7 +1404,7 @@
 
   function computeUiState() {
     if (state.backupInProgress) return "backup-in-progress";
-    if (!supportsFileSystemAccess) return "unsupported";
+    if (!supportsAnyBackupFolder) return "unsupported";
     if (state.permissionState === BACKUP_PERMISSION_STATES.DISCONNECTED) return "no-folder-selected";
     if (state.permissionState !== BACKUP_PERMISSION_STATES.CONNECTED) return "permission-required"; // permission-required | unavailable
     if (state.lastBackupError) return "failed";
@@ -1335,15 +1418,20 @@
     return elapsedMs >= intervalConfig.ms ? "backup-due" : "waiting";
   }
 
-  // computeDisplayStatus() is getStatus() plus the two fields above — kept
-  // as a separate function (rather than folded into getStatus() itself)
-  // so getStatus()'s existing shape/contract for any earlier-part caller
-  // never changes.
   function computeDisplayStatus() {
     const uiState = computeUiState();
+    const label = getBackupFolderLabel();
+    let uiStatusLabel = UI_STATUS_LABELS[uiState] || "";
+    if (!supportsFileSystemAccess && supportsDirectoryInput && label && uiState !== "backup-in-progress") {
+      if (uiState === "connected" || uiState === "waiting" || uiState === "backup-due") {
+        uiStatusLabel = `Linked to "${label}" (device backup active; Back Up Now downloads a copy for SD card).`;
+      } else if (uiState === "disabled") {
+        uiStatusLabel = `Linked to "${label}" — click Back Up Now to save a JSON copy to SD card.`;
+      }
+    }
     return Object.assign(getStatus(), {
       uiState,
-      uiStatusLabel: UI_STATUS_LABELS[uiState] || "",
+      uiStatusLabel,
     });
   }
 

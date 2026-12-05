@@ -3585,35 +3585,38 @@
   const YW_FOLDER_SYNC_ENABLED_STORAGE = "vocabRegister_youtubePlaylistFolderSyncOn"; // "true" once a folder's been connected at least once, so restore is only attempted when relevant
 
   function folderSyncAvailable() {
-    return !!(window.YouTubePlaylistFolder && window.YouTubePlaylistFolder.supportsFileSystemAccess);
+    return !!(
+      window.YouTubePlaylistFolder &&
+      (window.YouTubePlaylistFolder.supportsFolderConnect || window.YouTubePlaylistFolder.supportsFileSystemAccess)
+    );
   }
   function folderSyncConnected() {
     return !!(window.YouTubePlaylistFolder && window.YouTubePlaylistFolder.isConnected());
   }
 
-  // Rebinds the 📁 Folder button's label/title every time it exists in the
-  // DOM — called after connect/disconnect/failed-write AND from inside
-  // renderPlaylistLibrary() itself, since that function rebuilds the
-  // button fresh on every render (same convention as the Export/Import
-  // buttons right next to it).
   function renderFolderSyncStatus() {
     const btn = document.getElementById("yw-playlist-folder-btn");
     if (!btn) return;
     if (!folderSyncAvailable()) {
       btn.disabled = true;
-      btn.title = "Needs a browser with folder access (Chrome or Edge) to sync playlists live to disk.";
+      btn.title = "Needs a browser with folder access to sync playlists.";
       btn.textContent = "📁 Folder";
       return;
     }
     btn.disabled = false;
+    const isFallbackMode = !window.YouTubePlaylistFolder.supportsFileSystemAccess;
     if (folderSyncConnected()) {
       const label = window.YouTubePlaylistFolder.getFolderLabel() || "connected folder";
       btn.textContent = `📁 Synced: ${label}`;
-      btn.title = `Playlists are being saved live to "${label}" instead of browser storage. Click to disconnect.`;
+      btn.title = isFallbackMode
+        ? `Connected to "${label}" (saved in high-capacity browser storage — use Export to save a copy back to your SD card). Click to disconnect.`
+        : `Playlists are being saved live to "${label}" instead of browser storage. Click to disconnect.`;
       btn.classList.add("yw-folder-connected");
     } else {
       btn.textContent = "📁 Folder";
-      btn.title = "Connect a local folder to save playlists there instead of browser storage — avoids running out of storage with a large library.";
+      btn.title = isFallbackMode
+        ? "Connect a folder on your device or SD card to load youtube-playlists.json and save in high-capacity storage."
+        : "Connect a local folder to save playlists there instead of browser storage — avoids running out of storage with a large library.";
       btn.classList.remove("yw-folder-connected");
     }
   }

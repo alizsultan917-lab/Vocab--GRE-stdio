@@ -37,9 +37,11 @@
 "use strict";
 
 const YPF_DB_NAME = "litVocabYoutubePlaylistFS";
-const YPF_DB_VERSION = 1;
+const YPF_DB_VERSION = 2;
 const YPF_STORE = "handles";
+const YPF_CACHE_STORE = "playlistsCache";
 const YPF_HANDLE_KEY = "playlistFolder";
+const YPF_CACHE_KEY = "fallbackPlaylists";
 
 // localStorage: folder label ONLY (for display) — never the handle
 // itself (not JSON-serializable) and never playlist data (that's the
@@ -49,39 +51,43 @@ const YPF_META_STORAGE = "litVocabYoutubePlaylistFolderMeta";
 const YOUTUBE_PLAYLISTS_FILENAME = "youtube-playlists.json";
 
 const supportsFileSystemAccess = "showDirectoryPicker" in window;
+const supportsDirectoryInput = typeof document !== "undefined" && "webkitdirectory" in document.createElement("input");
 
-// ---- tiny IndexedDB helper (same shape as wallpaper-folder-service.js;
-// only ever stores the ONE FileSystemDirectoryHandle under YPF_HANDLE_KEY) ---
+// ---- tiny IndexedDB helper ---
 function openHandleDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(YPF_DB_NAME, YPF_DB_VERSION);
-    req.onupgradeneeded = () => req.result.createObjectStore(YPF_STORE);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(YPF_STORE)) db.createObjectStore(YPF_STORE);
+      if (!db.objectStoreNames.contains(YPF_CACHE_STORE)) db.createObjectStore(YPF_CACHE_STORE);
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
-async function idbGet(key) {
+async function idbGetFrom(storeName, key) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
-    const req = db.transaction(YPF_STORE, "readonly").objectStore(YPF_STORE).get(key);
+    const req = db.transaction(storeName, "readonly").objectStore(storeName).get(key);
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = () => reject(req.error);
   });
 }
-async function idbSet(key, value) {
+async function idbSetIn(storeName, key, value) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(YPF_STORE, "readwrite");
-    tx.objectStore(YPF_STORE).put(value, key);
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).put(value, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 }
-async function idbDelete(key) {
+async function idbDeleteFrom(storeName, key) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(YPF_STORE, "readwrite");
-    tx.objectStore(YPF_STORE).delete(key);
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -99,6 +105,8 @@ function writeMeta(meta) {
 }
 
 let dirHandle = null; // FileSystemDirectoryHandle | null — the live in-memory handle for this tab
+let fallbackFolderConnected = false;
+let fallbackReadPayload = null;
 
 // Serializes writes so two rapid saves can never race and interleave
 // partial writes to the same file — each write waits for the previous
@@ -115,29 +123,116 @@ async function ensureReadWritePermission(handle) {
   }
 }
 
-// Opens the native folder picker and grants this app read/write access.
-// Returns the folder's display name, or null if the person cancelled the
-// picker (an AbortError, which callers treat as "not an error").
-async function connect() {
-  if (!supportsFileSystemAccess) return null;
-  const handle = await window.showDirectoryPicker({ id: "youtubePlaylists", mode: "readwrite" });
-  const granted = await ensureReadWritePermission(handle);
-  if (!granted) return null;
-  dirHandle = handle;
-  await idbSet(YPF_HANDLE_KEY, handle);
-  writeMeta({ folderLabel: handle.name });
-  return handle.name;
+function pickDirectoryViaInput() {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.setAttribute("webkitdirectory", "");
+    input.setAttribute("directory", "");
+    input.multiple = true;
+    input.style.display = "none";
+    document.body.appendChild(input);
+
+    let settled = false;
+    const cleanup = () => {
+      input.removeEventListener("change", onChange);
+      input.removeEventListener("cancel", onCancel);
+      window.removeEventListener("focus", onFocus);
+      input.remove();
+    };
+    const onCancel = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(Object.assign(new Error("Cancelled"), { name: "AbortError" }));
+    };
+    const onFocus = () => {
+      setTimeout(() => {
+        if (!settled && !(input.files && input.files.length)) onCancel();
+      }, 1200);
+    };
+    const onChange = () => {
+      if (settled) return;
+      settled = true;
+      const files = Array.from(input.files || []);
+      cleanup();
+      resolve(files);
+    };
+    input.addEventListener("change", onChange, { once: true });
+    input.addEventListener("cancel", onCancel, { once: true });
+    window.addEventListener("focus", onFocus, { once: true });
+    input.click();
+  });
 }
 
-// Re-attaches to the last-used folder on page load. Always re-requests
-// permission — browsers never silently trust a stored grant across
-// sessions, even though the handle itself persists fine in IndexedDB.
-// Returns the folder name, or null (never throws) if there's nothing to
-// restore, the folder's gone, or permission wasn't re-granted — callers
-// treat null as "just stay on localStorage, no error needed".
+// Opens the native folder picker (desktop File System Access API, or Android
+// SD-card/local folder picker via <input webkitdirectory>).
+async function connect() {
+  if (supportsFileSystemAccess) {
+    const handle = await window.showDirectoryPicker({ id: "youtubePlaylists", mode: "readwrite" });
+    const granted = await ensureReadWritePermission(handle);
+    if (!granted) return null;
+    dirHandle = handle;
+    fallbackFolderConnected = false;
+    fallbackReadPayload = null;
+    await idbSetIn(YPF_STORE, YPF_HANDLE_KEY, handle);
+    writeMeta({ folderLabel: handle.name });
+    return handle.name;
+  }
+
+  if (!supportsDirectoryInput) return null;
+  const files = await pickDirectoryViaInput();
+  const firstRel = files[0]?.webkitRelativePath || "";
+  const label = firstRel.includes("/") ? firstRel.split("/")[0] : "SD Card / Device Folder";
+
+  // Locate youtube-playlists.json (or any JSON file with a playlists array)
+  fallbackReadPayload = null;
+  const preferred =
+    files.find((f) => f.name.toLowerCase() === YOUTUBE_PLAYLISTS_FILENAME) ||
+    files.find((f) => /\.json$/i.test(f.name) && /playlist/i.test(f.name));
+  const candidates = preferred ? [preferred, ...files.filter((f) => f !== preferred && /\.json$/i.test(f.name))] : files.filter((f) => /\.json$/i.test(f.name));
+  for (const file of candidates) {
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (parsed && Array.isArray(parsed.playlists)) {
+        fallbackReadPayload = parsed;
+        break;
+      }
+    } catch {
+      // skip invalid JSON
+    }
+  }
+
+  fallbackFolderConnected = true;
+  writeMeta({ folderLabel: label });
+  if (fallbackReadPayload) {
+    try {
+      await idbSetIn(YPF_CACHE_STORE, YPF_CACHE_KEY, fallbackReadPayload);
+    } catch {
+      // non-fatal
+    }
+  }
+  return label;
+}
+
+// Re-attaches to the last-used folder on page load.
 async function restoreConnection() {
-  if (!supportsFileSystemAccess) return null;
-  const handle = await idbGet(YPF_HANDLE_KEY);
+  if (!supportsFileSystemAccess) {
+    const label = getFolderLabel();
+    if (!label) return null;
+    try {
+      const cached = await idbGetFrom(YPF_CACHE_STORE, YPF_CACHE_KEY);
+      if (cached && Array.isArray(cached.playlists)) {
+        fallbackReadPayload = cached;
+        fallbackFolderConnected = true;
+        return label;
+      }
+    } catch {
+      // non-fatal
+    }
+    return null;
+  }
+  const handle = await idbGetFrom(YPF_STORE, YPF_HANDLE_KEY);
   if (!handle) return null;
   const granted = await ensureReadWritePermission(handle);
   if (!granted) return null;
@@ -148,53 +243,63 @@ async function restoreConnection() {
 
 async function disconnect() {
   dirHandle = null;
+  fallbackFolderConnected = false;
+  fallbackReadPayload = null;
   writeMeta({ folderLabel: null });
   try {
-    await idbDelete(YPF_HANDLE_KEY);
+    await idbDeleteFrom(YPF_STORE, YPF_HANDLE_KEY);
+    await idbDeleteFrom(YPF_CACHE_STORE, YPF_CACHE_KEY);
   } catch {
-    /* non-fatal — worst case a stale handle sits in IndexedDB and the
-       next restoreConnection() attempt just fails its permission check */
+    /* non-fatal */
   }
 }
 
 function isConnected() {
-  return !!dirHandle;
+  return !!(dirHandle || fallbackFolderConnected);
 }
 
 function getFolderLabel() {
   return readMeta().folderLabel;
 }
 
-// Reads YOUTUBE_PLAYLISTS_FILENAME back out of the connected folder.
-// Returns null (never throws) if nothing's connected, the file doesn't
-// exist yet (a freshly-chosen empty folder), or it can't be parsed —
-// every case the caller should treat as "nothing to load from here".
 async function readPlaylists() {
-  if (!dirHandle) return null;
-  try {
-    const fileHandle = await dirHandle.getFileHandle(YOUTUBE_PLAYLISTS_FILENAME, { create: false });
-    const file = await fileHandle.getFile();
-    const text = await file.text();
-    return JSON.parse(text);
-  } catch {
-    return null; // NotFoundError (no file yet) or malformed JSON — either way, nothing usable
+  if (dirHandle) {
+    try {
+      const fileHandle = await dirHandle.getFileHandle(YOUTUBE_PLAYLISTS_FILENAME, { create: false });
+      const file = await fileHandle.getFile();
+      const text = await file.text();
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
   }
+  if (fallbackFolderConnected) {
+    if (fallbackReadPayload) return fallbackReadPayload;
+    try {
+      return await idbGetFrom(YPF_CACHE_STORE, YPF_CACHE_KEY);
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
-// Writes the given playlists array to YOUTUBE_PLAYLISTS_FILENAME in the
-// connected folder, in this app's own export shape (see
-// buildPlaylistExportPayload() in youtube-window.js) so the same file
-// also opens cleanly via Import if someone ever wants to do that
-// instead. Returns true/false rather than throwing — the caller (see
-// savePlaylistsToStorage() in youtube-window.js) decides how to surface
-// a failure, same convention as the rest of this app's storage writes.
 async function writePlaylists(playlistsArray) {
-  if (!dirHandle) return false;
+  if (!dirHandle && !fallbackFolderConnected) return false;
   const payload = {
     app: "vocabRegister-youtube-playlists",
     syncedAt: Date.now(),
     playlists: Array.isArray(playlistsArray) ? playlistsArray : [],
   };
+  if (!dirHandle && fallbackFolderConnected) {
+    fallbackReadPayload = payload;
+    try {
+      await idbSetIn(YPF_CACHE_STORE, YPF_CACHE_KEY, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const run = async () => {
     try {
       const fileHandle = await dirHandle.getFileHandle(YOUTUBE_PLAYLISTS_FILENAME, { create: true });
@@ -203,15 +308,9 @@ async function writePlaylists(playlistsArray) {
       await writable.close();
       return true;
     } catch {
-      // Permission revoked mid-session, folder moved/deleted, disk full,
-      // etc. — non-fatal, the caller falls back to localStorage for this
-      // save and the person keeps working either way.
       return false;
     }
   };
-  // Chain onto the queue so overlapping calls (e.g. a burst of playlist
-  // edits, each debounced-but-still-close-together) write in order
-  // instead of two createWritable() streams fighting over the same file.
   const result = writeQueue.then(run, run);
   writeQueue = result.catch(() => {});
   return result;
@@ -219,6 +318,8 @@ async function writePlaylists(playlistsArray) {
 
 window.YouTubePlaylistFolder = {
   supportsFileSystemAccess,
+  supportsDirectoryInput,
+  supportsFolderConnect: supportsFileSystemAccess || supportsDirectoryInput,
   connect,
   restoreConnection,
   disconnect,

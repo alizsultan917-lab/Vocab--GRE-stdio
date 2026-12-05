@@ -314,10 +314,17 @@ const SETTINGS_FILE_NAME = "app-settings-backup.json";
 const HANDLE_DB_NAME = "litVocabFSHandles";
 const HANDLE_DB_STORE = "handles";
 const HANDLE_DB_KEY = "vocabFolder";
+const ENTRIES_FALLBACK_DB_NAME = "litVocabEntriesFallbackDB";
+const ENTRIES_FALLBACK_STORE = "entries";
+const ENTRIES_FALLBACK_KEY = "allEntries";
+const ANDROID_VOCAB_FOLDER_LABEL_STORAGE = "litVocabAndroidFolderLabel";
 const supportsFileSystemAccess = "showDirectoryPicker" in window;
+const supportsDirectoryInput =
+  typeof HTMLInputElement !== "undefined" && "webkitdirectory" in document.createElement("input");
 
 let vocabDirHandle = null;    // FileSystemDirectoryHandle, once a folder has been picked
 let usingDiskStorage = false; // true once that folder's permission is actually confirmed
+let androidVocabFolderLabel = localStorage.getItem(ANDROID_VOCAB_FOLDER_LABEL_STORAGE) || "";
 
 /* ----- Google Drive cloud storage (optional, works alongside local folder) -----
    Uses Google Identity Services (loaded in index.html) for an implicit-flow
@@ -542,6 +549,8 @@ const storageIcon = document.getElementById("storage-icon");
 const storagePanel = document.getElementById("storage-panel");
 const chooseFolderBtn = document.getElementById("choose-folder-btn");
 const reconnectFolderBtn = document.getElementById("reconnect-folder-btn");
+const saveToSdBtn = document.getElementById("save-to-sd-btn");
+const vocabFolderFallbackInput = document.getElementById("vocab-folder-fallback-input");
 
 const cloudStatus = document.getElementById("cloud-status");
 const connectDriveBtn = document.getElementById("connect-drive-btn");
@@ -698,6 +707,50 @@ const saveEditBtn = document.getElementById("save-edit-btn");
 /* ---------------------------------------------------------------------
    PERSISTENCE
 --------------------------------------------------------------------- */
+function openEntriesFallbackDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(ENTRIES_FALLBACK_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(ENTRIES_FALLBACK_STORE)) {
+        req.result.createObjectStore(ENTRIES_FALLBACK_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveEntriesToFallbackIDB(list) {
+  try {
+    const db = await openEntriesFallbackDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(ENTRIES_FALLBACK_STORE, "readwrite");
+      tx.objectStore(ENTRIES_FALLBACK_STORE).put(list, ENTRIES_FALLBACK_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch (err) {
+    console.warn("Failed to mirror entries to IndexedDB:", err);
+    return false;
+  }
+}
+
+async function loadEntriesFromFallbackIDB() {
+  try {
+    const db = await openEntriesFallbackDB();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(ENTRIES_FALLBACK_STORE, "readonly");
+      const req = tx.objectStore(ENTRIES_FALLBACK_STORE).get(ENTRIES_FALLBACK_KEY);
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch (err) {
+    console.warn("Failed to read entries from IndexedDB fallback:", err);
+    return null;
+  }
+}
+
 function loadEntriesFromLocalStorage() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -709,6 +762,7 @@ function loadEntriesFromLocalStorage() {
 }
 
 function saveEntriesToLocalStorage(hasDurableBackup) {
+  saveEntriesToFallbackIDB(entries);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
   } catch (err) {
@@ -716,15 +770,13 @@ function saveEntriesToLocalStorage(hasDurableBackup) {
     // localStorage has its own small quota (~5-10MB) that a connected
     // folder/Drive does nothing to raise — this mirror write can fail on
     // its own even though the real save to your folder or Drive just
-    // succeeded. Only alarm the person when localStorage genuinely is
-    // their only backup; otherwise this is just a stale mirror, not lost
-    // data, so log it instead of interrupting them.
+    // succeeded. Also IndexedDB mirrors entries automatically for Android.
     if (hasDurableBackup) {
       console.warn(
         "Browser-storage mirror is out of sync (quota exceeded), but your entry is safely saved to your connected folder/Drive."
       );
     } else {
-      alert("Could not save your entry — your browser storage may be full or disabled.");
+      console.warn("localStorage quota reached; entries remain mirrored in IndexedDB.");
     }
   }
 }
@@ -1041,11 +1093,136 @@ async function offerSettingsRestore() {
   return true;
 }
 
+function pickVocabFolderViaInput(inputEl) {
+  if (!inputEl) return Promise.reject(new Error("Folder picker input missing."));
+  return new Promise((resolve, reject) => {
+    inputEl.value = "";
+    let settled = false;
+    let focusTimer = null;
+
+    const cleanup = () => {
+      inputEl.removeEventListener("change", onChange);
+      inputEl.removeEventListener("cancel", onCancel);
+      window.removeEventListener("focus", onFocus);
+      if (focusTimer) clearTimeout(focusTimer);
+    };
+
+    const finishCancel = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = new Error("Folder selection cancelled.");
+      err.name = "AbortError";
+      reject(err);
+    };
+
+    const onChange = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Array.from(inputEl.files || []));
+    };
+
+    const onCancel = () => finishCancel();
+    const onFocus = () => {
+      if (focusTimer) clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => {
+        if (!settled && !(inputEl.files && inputEl.files.length)) finishCancel();
+      }, 1200);
+    };
+
+    inputEl.addEventListener("change", onChange, { once: true });
+    inputEl.addEventListener("cancel", onCancel, { once: true });
+    window.addEventListener("focus", onFocus, { once: true });
+    inputEl.click();
+  });
+}
+
+async function connectStorageFolderViaInput() {
+  try {
+    const files = await pickVocabFolderViaInput(vocabFolderFallbackInput);
+    const firstRel = files[0]?.webkitRelativePath || "";
+    const inferredLabel = firstRel.includes("/") ? firstRel.split("/")[0] : "";
+    const folderLabel = inferredLabel || "SD Card / Device Folder";
+
+    let diskEntries = [];
+    const exactEntriesFile = files.find((f) => f.name === ENTRIES_FILE_NAME);
+    const candidateJsonFiles = exactEntriesFile
+      ? [exactEntriesFile]
+      : files.filter((f) => /\.json$/i.test(f.name) && f.name !== SETTINGS_FILE_NAME && !f.name.startsWith("vocabulary-backup-"));
+
+    for (const jf of candidateJsonFiles) {
+      try {
+        const parsed = JSON.parse(await jf.text());
+        if (Array.isArray(parsed)) {
+          diskEntries = parsed;
+          break;
+        }
+        if (parsed && Array.isArray(parsed.entries)) {
+          diskEntries = parsed.entries;
+          break;
+        }
+      } catch {
+        // ignore non-vocab json
+      }
+    }
+
+    entries = await resolveEntriesOnConnect(diskEntries);
+    androidVocabFolderLabel = folderLabel;
+    _origLocalStorageSetItem(ANDROID_VOCAB_FOLDER_LABEL_STORAGE, folderLabel);
+    saveEntriesToLocalStorage(true);
+
+    let willReload = false;
+    const settingsFile = files.find((f) => f.name === SETTINGS_FILE_NAME);
+    if (settingsFile) {
+      try {
+        const diskSettings = JSON.parse(await settingsFile.text());
+        if (diskSettings && typeof diskSettings === "object" && Object.keys(diskSettings).length > 0) {
+          const restore = confirm(
+            "This folder also has a saved app-settings backup (layout, colors, and other customization).\n\n" +
+              "Click OK to restore those settings now (the page will reload).\n" +
+              "Click Cancel to keep your current settings."
+          );
+          if (restore) {
+            applySettingsSnapshot(diskSettings);
+            willReload = true;
+          }
+        }
+      } catch {
+        // ignore invalid settings file
+      }
+    }
+
+    refreshBookFilterOptions();
+    refreshBookDatalist();
+    renderTable();
+    updateStorageStatusUI();
+    storagePanel.classList.add("hidden");
+    if (willReload) {
+      location.reload();
+      return;
+    }
+    alert(
+      `Connected to "${folderLabel}"! Your words are loaded and saved cleanly on this device. ` +
+        `Use "Save Copy to SD Card" whenever you want to write an updated ${ENTRIES_FILE_NAME} file back to your SD card folder.`
+    );
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      console.error("Android folder selection failed:", err);
+      alert("Couldn't read that folder. Nothing was changed.");
+    }
+  }
+}
+
 async function chooseStorageFolder() {
   if (!supportsFileSystemAccess) {
+    if (supportsDirectoryInput && vocabFolderFallbackInput) {
+      await connectStorageFolderViaInput();
+      return;
+    }
     alert(
-      "Your browser doesn't support choosing a local folder (try Chrome or Edge on desktop). " +
-        "Your words will keep being saved in browser storage instead."
+      "Your browser doesn't support choosing a local folder. " +
+        "Your words will keep being saved in high-capacity browser storage instead."
     );
     return;
   }
@@ -1115,15 +1292,29 @@ async function reconnectStorageFolder() {
 function updateStorageStatusUI() {
   updateCloudStatusUI();
   if (!supportsFileSystemAccess) {
-    storageStatus.textContent =
-      "Your browser doesn't support local folder storage — using browser storage (~10MB limit). Try Chrome or Edge on desktop for unlimited folder storage.";
-    storageIcon.textContent = "💾";
-    storageToggleBtn.classList.remove("needs-attention");
-    chooseFolderBtn.classList.add("hidden");
-    reconnectFolderBtn.classList.add("hidden");
+    if (supportsDirectoryInput) {
+      storageStatus.textContent = androidVocabFolderLabel
+        ? `Linked to SD card / device folder "${androidVocabFolderLabel}" (full browser storage + 1-tap SD card save).`
+        : "Connect a folder on your SD card or device storage to import/sync your register.";
+      storageIcon.textContent = androidVocabFolderLabel ? "📁" : "💾";
+      storageToggleBtn.classList.remove("needs-attention");
+      chooseFolderBtn.textContent = androidVocabFolderLabel ? "Change SD / Folder" : "Connect SD Card / Folder";
+      chooseFolderBtn.classList.remove("hidden");
+      reconnectFolderBtn.classList.add("hidden");
+      saveToSdBtn?.classList.toggle("hidden", !androidVocabFolderLabel && entries.length === 0);
+    } else {
+      storageStatus.textContent =
+        "Using browser storage for your vocabulary register.";
+      storageIcon.textContent = "💾";
+      storageToggleBtn.classList.remove("needs-attention");
+      chooseFolderBtn.classList.add("hidden");
+      reconnectFolderBtn.classList.add("hidden");
+      saveToSdBtn?.classList.add("hidden");
+    }
     return;
   }
 
+  saveToSdBtn?.classList.add("hidden");
   if (usingDiskStorage && vocabDirHandle) {
     storageStatus.textContent = `Saving to folder "${vocabDirHandle.name}" — limited only by your free disk space.`;
     storageIcon.textContent = "📁";
@@ -1169,6 +1360,10 @@ document.addEventListener("click", (e) => {
 
 chooseFolderBtn.addEventListener("click", chooseStorageFolder);
 reconnectFolderBtn.addEventListener("click", reconnectStorageFolder);
+saveToSdBtn?.addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(entries, null, 2)], { type: "application/json" });
+  downloadBlob(blob, ENTRIES_FILE_NAME);
+});
 
 /* ---------------------------------------------------------------------
    CUSTOMIZE LAYOUT — lets the person drag AND resize key controls
@@ -2772,10 +2967,18 @@ async function loadEntries() {
     // anything already sitting in browser storage so nothing is lost.
     if (entries.length === 0) {
       perfTime("Local Storage I/O", loadEntriesFromLocalStorage);
+      if (entries.length === 0) {
+        const idbEntries = await loadEntriesFromFallbackIDB();
+        if (idbEntries && idbEntries.length > 0) entries = idbEntries;
+      }
       if (entries.length > 0) await perfTimeAsync("Folder / Drive Sync", () => writeEntriesToDisk(entries));
     }
   } else {
     perfTime("Local Storage I/O", loadEntriesFromLocalStorage);
+    if (entries.length === 0) {
+      const idbEntries = await loadEntriesFromFallbackIDB();
+      if (idbEntries && idbEntries.length > 0) entries = idbEntries;
+    }
   }
 
   // MIGRATION 1: entries saved before the dual-stream (manual/AI bucket)
@@ -7126,8 +7329,13 @@ chooseWallpaperFolderBtn?.addEventListener("click", async () => {
     }
   } catch (err) {
     if (wallpaperFolderStatus) {
-      wallpaperFolderStatus.classList.remove("hidden");
-      wallpaperFolderStatus.textContent = err.message || "Couldn't read that folder.";
+      if (err?.name === "AbortError") {
+        wallpaperFolderStatus.classList.add("hidden");
+        wallpaperFolderStatus.textContent = "";
+      } else {
+        wallpaperFolderStatus.classList.remove("hidden");
+        wallpaperFolderStatus.textContent = err.message || "Couldn't read that folder.";
+      }
     }
   }
 });
@@ -10055,8 +10263,37 @@ editModal.addEventListener("click", (e) => {
 });
 
 /* ---------------------------------------------------------------------
-   SPEECH SYNTHESIS — American & British pronunciation
+   SPEECH SYNTHESIS & MOBILE-SAFE PRONUNCIATION ENGINE
+   - American (US) & British (UK) pronunciation
+   - Synchronous user-gesture playback + Android TTS / Audio fallbacks
 --------------------------------------------------------------------- */
+const isAndroidBrowser = /Android/i.test(navigator.userAgent || "");
+const isMobileDevice = isAndroidBrowser || /iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+const SILENT_UNLOCK_WAV =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+// Reusable persistent HTMLAudioElement. Keeping one element unlocked on the
+// first user gesture allows reliable playback on Android Chrome / mobile even
+// across fallbacks where setTimeout callbacks run slightly later.
+const sharedPronunciationAudio = new Audio();
+sharedPronunciationAudio.preload = "auto";
+sharedPronunciationAudio.setAttribute("referrerpolicy", "no-referrer");
+let mobileAudioUnlocked = false;
+let activeSpeechUtterance = null;
+let ttsWatchdogTimer = null;
+let ttsCancelDelayTimer = null;
+
+function clearTtsTimers() {
+  if (ttsWatchdogTimer) {
+    clearTimeout(ttsWatchdogTimer);
+    ttsWatchdogTimer = null;
+  }
+  if (ttsCancelDelayTimer) {
+    clearTimeout(ttsCancelDelayTimer);
+    ttsCancelDelayTimer = null;
+  }
+}
+
 function loadVoices() {
   availableVoices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
 }
@@ -10064,23 +10301,44 @@ function loadVoices() {
 if ("speechSynthesis" in window) {
   loadVoices();
   window.speechSynthesis.onvoiceschanged = loadVoices;
+}
 
-  // Speak a silent, empty utterance right away to wake the speech synthesis
-  // engine and encourage the browser to populate getVoices() early.
+function unlockPronunciationAudioOnGesture(e) {
+  if (mobileAudioUnlocked) return;
+  if ("speechSynthesis" in window) {
+    loadVoices();
+  }
+  // If user is directly tapping a pronunciation button right now, let
+  // playAudioChain use sharedPronunciationAudio directly without racing it.
+  if (e?.target?.closest && e.target.closest(PRON_BUTTON_SELECTOR)) return;
   try {
-    const warmUp = new SpeechSynthesisUtterance("");
-    warmUp.volume = 0;
-    window.speechSynthesis.speak(warmUp);
-  } catch (err) {
-    console.warn("Speech engine warm-up failed:", err);
+    sharedPronunciationAudio.volume = 0;
+    sharedPronunciationAudio.src = SILENT_UNLOCK_WAV;
+    const p = sharedPronunciationAudio.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        mobileAudioUnlocked = true;
+        try {
+          sharedPronunciationAudio.pause();
+          sharedPronunciationAudio.currentTime = 0;
+        } catch {
+          // non-fatal
+        }
+      }).catch(() => {});
+    } else {
+      mobileAudioUnlocked = true;
+    }
+  } catch {
+    // non-fatal
   }
 }
 
+document.addEventListener("pointerdown", unlockPronunciationAudioOnGesture, { capture: true, passive: true });
+document.addEventListener("keydown", unlockPronunciationAudioOnGesture, { capture: true, passive: true });
+
 // Prefer on-device (localService === true) voices so speech starts
 // instantaneously (~10ms) instead of stalling on remote server-streamed
-// voices (like Chrome's remote "Google US/UK English" voices which can
-// add 500ms-2000ms of network round-trip latency per click). Falls back
-// to remote voices only if no local voice matches the accent.
+// voices. Falls back cleanly to remote voices if no local voice matches.
 function preferBestVoice(candidates) {
   if (!candidates.length) return null;
   const local = candidates.filter((v) => v.localService === true);
@@ -10101,37 +10359,43 @@ function preferBestVoice(candidates) {
     "google",
   ];
   for (const hint of preferredHints) {
-    const hit = pool.find((v) => v.name.toLowerCase().includes(hint));
+    const hit = pool.find((v) => (v.name || "").toLowerCase().includes(hint));
     if (hit) return hit;
   }
   return pool[0];
 }
 
 function pickVoice(accent) {
-  if (!availableVoices.length && "speechSynthesis" in window) {
+  if ("speechSynthesis" in window && !availableVoices.length) {
     loadVoices();
   }
-  const isUK = accent === "uk";
-  const targetLang = isUK ? "en-GB" : "en-US";
-  const targetLower = targetLang.toLowerCase();
+  if (!availableVoices.length) return null;
 
-  // Exact locale match first (case-insensitive for cross-OS safety).
-  const exactMatches = availableVoices.filter(
-    (v) => (v.lang || "").replace("_", "-").toLowerCase() === targetLower
-  );
+  const isUK = accent === "uk";
+  const targetLang = isUK ? "en-gb" : "en-us";
+
+  // Exact locale match first (Android often reports "en_GB" / "en_US").
+  const exactMatches = availableVoices.filter((v) => {
+    const norm = (v.lang || "").replace("_", "-").toLowerCase();
+    return norm === targetLang || norm.startsWith(`${targetLang}-`);
+  });
   if (exactMatches.length) return preferBestVoice(exactMatches);
 
-  // Some browsers/OSes expose accent-appropriate voices under names
-  // rather than a clean lang tag — match on those before giving up.
+  // Android / OS engines sometimes expose locale inside the voice name
+  // (e.g. "en-gb-x-rjs-local", "English (United Kingdom)", "British").
   const nameHints = isUK
-    ? ["uk english", "british", "daniel", "kate", "serena", "hazel", "arthur", "sonia", "ryan", "english (united kingdom)"]
-    : ["us english", "american", "samantha", "alex", "zira", "aria", "david", "english (united states)"];
-  const nameMatches = availableVoices.filter((v) =>
-    nameHints.some((hint) => v.name.toLowerCase().includes(hint))
-  );
+    ? ["uk english", "british", "daniel", "kate", "serena", "hazel", "arthur", "sonia", "ryan", "united kingdom", "great britain", "en-gb", "en_gb"]
+    : ["us english", "american", "samantha", "alex", "zira", "aria", "david", "united states", "en-us", "en_us"];
+  const nameMatches = availableVoices.filter((v) => {
+    const lname = (v.name || "").toLowerCase();
+    return nameHints.some((hint) => lname.includes(hint));
+  });
   if (nameMatches.length) return preferBestVoice(nameMatches);
 
-  // Broader "any English voice" fallback excluding the opposite accent's exact locale.
+  // On Android, don't force an opposite/generic voice object unless it matches
+  // the requested region — returning null lets us use regional TTS / audio fallback.
+  if (isAndroidBrowser) return null;
+
   const otherLang = isUK ? "en-us" : "en-gb";
   const broadMatches = availableVoices.filter((v) => {
     const normLang = (v.lang || "").replace("_", "-").toLowerCase();
@@ -10140,36 +10404,107 @@ function pickVoice(accent) {
   return preferBestVoice(broadMatches);
 }
 
-function speakWithBrowserTTS(word, accent, voice = pickVoice(accent)) {
+function speakWithBrowserTTS(word, accent, voice = pickVoice(accent), { isStale = null, onFailure = null } = {}) {
   if (!("speechSynthesis" in window)) {
-    alert("Sorry, your browser doesn't support speech synthesis.");
+    if (onFailure) onFailure();
     return;
   }
   const synth = window.speechSynthesis;
-  if (synth.speaking || synth.pending) {
-    synth.cancel();
+  clearTtsTimers();
+
+  const wasActive = synth.speaking || synth.pending;
+  if (wasActive) {
+    try {
+      synth.cancel();
+    } catch {
+      // non-fatal
+    }
   }
   if (synth.paused) {
-    synth.resume();
+    try {
+      synth.resume();
+    } catch {
+      // non-fatal
+    }
   }
+
   const utterance = new SpeechSynthesisUtterance(word);
+  activeSpeechUtterance = utterance; // keep strong ref so Chromium/Android doesn't GC mid-utterance
   if (voice) {
     utterance.voice = voice;
-    utterance.lang = voice.lang;
+    utterance.lang = (voice.lang || "").replace("_", "-") || (accent === "uk" ? "en-GB" : "en-US");
   } else {
     utterance.lang = accent === "uk" ? "en-GB" : "en-US";
   }
   utterance.rate = 0.92;
-  utterance.volume = getAppVolume() / 100;
-  synth.speak(utterance);
+  utterance.volume = Math.max(0, Math.min(1, getAppVolume() / 100));
+
+  let started = false;
+  let handledFailure = false;
+  const triggerFallback = () => {
+    if (handledFailure || started || isStale?.()) return;
+    handledFailure = true;
+    clearTtsTimers();
+    try {
+      synth.cancel();
+    } catch {
+      // non-fatal
+    }
+    if (onFailure) onFailure();
+  };
+
+  utterance.onstart = () => {
+    started = true;
+    clearTtsTimers();
+  };
+  utterance.onerror = () => {
+    triggerFallback();
+  };
+  utterance.onend = () => {
+    if (activeSpeechUtterance === utterance) activeSpeechUtterance = null;
+  };
+
+  const issueSpeak = () => {
+    if (isStale?.() || handledFailure) return;
+    try {
+      synth.speak(utterance);
+      // Watchdog: Android Chrome / WebViews sometimes swallow speechSynthesis.speak()
+      // silently (missing TTS engine or iframe TTS restriction). If it doesn't start
+      // within 450ms, seamlessly fall back to real accent audio.
+      if (onFailure) {
+        ttsWatchdogTimer = setTimeout(() => {
+          if (!started && !isStale?.()) {
+            triggerFallback();
+          }
+        }, 450);
+      }
+    } catch {
+      triggerFallback();
+    }
+  };
+
+  // Android Chromium drops speak() if called in the same tick as cancel().
+  // Only pause 50ms when cancel() actually ran; otherwise speak 100% synchronously.
+  if (wasActive && isMobileDevice) {
+    ttsCancelDelayTimer = setTimeout(issueSpeak, 50);
+  } else {
+    issueSpeak();
+  }
 }
 
-function googleTranslateTtsUrl(word) {
-  return `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&q=${encodeURIComponent(word)}&tl=en`;
+function googleTranslateTtsUrl(word, accent = "us") {
+  const tl = accent === "uk" ? "en-GB" : "en-US";
+  return `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&q=${encodeURIComponent(word)}&tl=${tl}`;
 }
 
-// Keep uncached remote clip wait ultra-short (280ms) so clicking or pressing
-// a shortcut NEVER stalls for 1.5s+ on slow/blocked servers before instant TTS.
+function youdaoTtsUrl(word, accent = "us") {
+  // Single words fallback: type=1 is British (UK), type=2 is American (US)
+  const type = accent === "uk" ? 1 : 2;
+  return `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(word)}&type=${type}`;
+}
+
+// Keep uncached remote clip wait ultra-short (280ms) on desktop so clicking
+// or pressing a shortcut NEVER stalls; mobile plays streams synchronously instead.
 const AUDIO_LOAD_TIMEOUT_MS = 280;
 const AUDIO_CLIP_CACHE_MAX = 150;
 
@@ -10177,17 +10512,15 @@ const AUDIO_CLIP_CACHE_MAX = 150;
 // normalized URL -> { status: "loading" | "ready" | "error", blobUrl, audio, promise }
 const audioClipCache = new Map();
 const failedAudioUrls = new Set();
-let activePlaybackAudio = null;
 
 function stopActivePlaybackAudio() {
-  if (!activePlaybackAudio) return;
+  clearTtsTimers();
   try {
-    activePlaybackAudio.pause();
-    activePlaybackAudio.currentTime = 0;
-  } catch (err) {
+    sharedPronunciationAudio.pause();
+    sharedPronunciationAudio.currentTime = 0;
+  } catch {
     // non-fatal
   }
-  activePlaybackAudio = null;
 }
 
 function evictOldestAudioCacheIfNeeded() {
@@ -10199,7 +10532,7 @@ function evictOldestAudioCacheIfNeeded() {
     if (oldEntry?.blobUrl) {
       try {
         URL.revokeObjectURL(oldEntry.blobUrl);
-      } catch (err) {
+      } catch {
         // non-fatal
       }
     }
@@ -10238,31 +10571,11 @@ function preloadAudioUrl(url) {
       record.status = "ready";
       return record;
     } catch (fetchErr) {
-      // If CORS blocks fetch() bytes, fall back to warming an HTMLAudioElement
-      return await new Promise((resolve) => {
-        const preAudio = new Audio();
-        preAudio.preload = "auto";
-        let settled = false;
-        const finish = (ok, permanentError = false) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (ok) {
-            record.audio = preAudio;
-            record.status = "ready";
-            resolve(record);
-          } else {
-            if (permanentError) failedAudioUrls.add(normalized);
-            else audioClipCache.delete(normalized);
-            record.status = "error";
-            resolve(null);
-          }
-        };
-        const timer = setTimeout(() => finish(false, false), 3000);
-        preAudio.addEventListener("canplay", () => finish(true), { once: true });
-        preAudio.addEventListener("error", () => finish(false, true), { once: true });
-        preAudio.src = normalized;
-      });
+      // If CORS blocks fetch() bytes, mark uncached rather than failing permanently;
+      // sharedPronunciationAudio can still stream the URL directly without CORS.
+      audioClipCache.delete(normalized);
+      record.status = "error";
+      return null;
     }
   })();
 
@@ -10275,43 +10588,109 @@ function preloadEntryAudio(entry) {
   preloadAudioUrl(entry.phonetics.uk?.audio);
 }
 
-async function playCachedAudioRecord(record, isStaleFn) {
-  if (isStaleFn?.()) return false;
-  const vol = getAppVolume() / 100;
-  if (record?.blobUrl) {
-    const audio = new Audio(record.blobUrl);
-    audio.volume = vol;
-    stopActivePlaybackAudio();
-    activePlaybackAudio = audio;
-    audio.addEventListener(
-      "ended",
-      () => {
-        if (activePlaybackAudio === audio) activePlaybackAudio = null;
-      },
-      { once: true }
-    );
-    await audio.play();
-    return true;
-  }
-  if (record?.audio) {
-    const audio = record.audio;
+function playUrlOnSharedPlayer(url, isStaleFn) {
+  if (!url || isStaleFn?.()) return Promise.reject(new Error("cancelled"));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let loadTimer = null;
+
+    const cleanup = () => {
+      sharedPronunciationAudio.removeEventListener("playing", onPlaying);
+      sharedPronunciationAudio.removeEventListener("ended", onEnded);
+      sharedPronunciationAudio.removeEventListener("error", onError);
+      if (loadTimer) clearTimeout(loadTimer);
+    };
+    const onPlaying = () => {
+      mobileAudioUnlocked = true;
+      if (settled) return;
+      settled = true;
+      if (loadTimer) clearTimeout(loadTimer);
+    };
+    const onEnded = () => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+      }
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(new Error("audio load error"));
+      }
+    };
+
+    sharedPronunciationAudio.addEventListener("playing", onPlaying, { once: true });
+    sharedPronunciationAudio.addEventListener("ended", onEnded, { once: true });
+    sharedPronunciationAudio.addEventListener("error", onError, { once: true });
+
     try {
-      audio.currentTime = 0;
-    } catch (err) {
+      sharedPronunciationAudio.pause();
+      sharedPronunciationAudio.currentTime = 0;
+    } catch {
       // non-fatal
     }
-    audio.volume = vol;
-    stopActivePlaybackAudio();
-    activePlaybackAudio = audio;
-    audio.addEventListener(
-      "ended",
-      () => {
-        if (activePlaybackAudio === audio) activePlaybackAudio = null;
-      },
-      { once: true }
-    );
-    await audio.play();
-    return true;
+    try {
+      sharedPronunciationAudio.volume = Math.max(0, Math.min(1, getAppVolume() / 100));
+    } catch {
+      // iOS / some mobile browsers treat volume as read-only
+    }
+    sharedPronunciationAudio.src = url;
+
+    loadTimer = setTimeout(() => {
+      if (!settled && !isStaleFn?.() && sharedPronunciationAudio.paused) {
+        cleanup();
+        settled = true;
+        reject(new Error("stream timeout"));
+      }
+    }, 2200);
+
+    const playPromise = sharedPronunciationAudio.play();
+    if (playPromise && typeof playPromise.then === "function") {
+      playPromise
+        .then(() => {
+          mobileAudioUnlocked = true;
+          if (!settled) {
+            settled = true;
+            if (loadTimer) clearTimeout(loadTimer);
+            resolve();
+          }
+        })
+        .catch((err) => {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+    } else {
+      mobileAudioUnlocked = true;
+      settled = true;
+      if (loadTimer) clearTimeout(loadTimer);
+      resolve();
+    }
+  });
+}
+
+async function playFallbackAudioUrls(fallbackText, accent, isStale) {
+  const cleanText = String(fallbackText || "").trim();
+  if (!cleanText || isStale()) return false;
+
+  const candidates = [googleTranslateTtsUrl(cleanText, accent)];
+  // For single words, Youdao provides distinct UK (1) and US (2) studio recordings
+  if (!/\s/.test(cleanText)) {
+    candidates.push(youdaoTtsUrl(cleanText, accent));
+  }
+
+  for (const url of candidates) {
+    if (isStale()) return false;
+    try {
+      await playUrlOnSharedPlayer(url, isStale);
+      return true;
+    } catch {
+      // try next fallback URL
+    }
   }
   return false;
 }
@@ -10323,20 +10702,25 @@ async function tryPlayAudio(url, isStaleFn) {
   }
 
   let record = audioClipCache.get(normalized);
+  if (record?.status === "ready" && record.blobUrl) {
+    await playUrlOnSharedPlayer(record.blobUrl, isStaleFn);
+    return;
+  }
+
+  // On mobile/Android, stream directly & synchronously inside the user gesture
+  // rather than awaiting fetch() (which loses transient user activation).
+  if (isMobileDevice) {
+    await playUrlOnSharedPlayer(normalized, isStaleFn);
+    return;
+  }
+
   if (!record) {
     record = preloadAudioUrl(normalized);
   }
-
-  if (record?.status === "ready") {
-    const played = await playCachedAudioRecord(record, isStaleFn);
-    if (played) return;
-  }
-
   if (record?.status === "error") {
     throw new Error("load error");
   }
 
-  // Still loading: wait up to AUDIO_LOAD_TIMEOUT_MS so click response never hangs
   if (record?.promise) {
     let timedOut = false;
     await Promise.race([
@@ -10349,9 +10733,9 @@ async function tryPlayAudio(url, isStaleFn) {
       ),
     ]);
     if (isStaleFn?.()) return;
-    if (!timedOut && record.status === "ready") {
-      const played = await playCachedAudioRecord(record, isStaleFn);
-      if (played) return;
+    if (!timedOut && record.status === "ready" && record.blobUrl) {
+      await playUrlOnSharedPlayer(record.blobUrl, isStaleFn);
+      return;
     }
     throw new Error(timedOut ? "timed out" : "load error");
   }
@@ -10369,53 +10753,94 @@ function cleanRespellingForSpeech(text) {
 
 let pronunciationPlaybackToken = 0;
 
-async function playAudioChain(word, accent, dictionaryAudioUrl, respellingText = "") {
+function playAudioChain(word, accent, dictionaryAudioUrl, respellingText = "") {
   const myToken = ++pronunciationPlaybackToken;
   const isStale = () => myToken !== pronunciationPlaybackToken;
+  const fallbackText = respellingText || word;
 
   // Immediately stop any previous audio or speech before starting the new word.
   stopActivePlaybackAudio();
-  if ("speechSynthesis" in window) {
-    const synth = window.speechSynthesis;
-    if (synth.speaking || synth.pending) {
-      synth.cancel();
-    }
-  }
 
   const normalizedUrl = normalizeAudioUrl(dictionaryAudioUrl);
-  if (normalizedUrl && !failedAudioUrls.has(normalizedUrl)) {
-    try {
-      await tryPlayAudio(normalizedUrl, isStale);
-      return;
-    } catch (err) {
-      if (isStale()) return;
-      console.warn(`${accent.toUpperCase()} dictionary clip skipped (${err.message}) — using instant voice.`, normalizedUrl);
+  const cachedReady = normalizedUrl && audioClipCache.get(normalizedUrl);
+  if (cachedReady?.status === "ready" && cachedReady.blobUrl) {
+    if ("speechSynthesis" in window) {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) synth.cancel();
     }
+    playUrlOnSharedPlayer(cachedReady.blobUrl, isStale).catch(() => {
+      if (!isStale()) speakOrStreamFallback(word, fallbackText, accent, isStale);
+    });
+    return;
   }
 
+  // Keep user gesture 100% synchronous on click!
+  if (normalizedUrl && !failedAudioUrls.has(normalizedUrl)) {
+    if ("speechSynthesis" in window) {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) synth.cancel();
+    }
+    tryPlayAudio(normalizedUrl, isStale).catch(() => {
+      if (!isStale()) speakOrStreamFallback(word, fallbackText, accent, isStale);
+    });
+    return;
+  }
+
+  speakOrStreamFallback(word, fallbackText, accent, isStale);
+}
+
+function ensureSharedAudioUnlockedSync() {
+  if (mobileAudioUnlocked) return;
+  try {
+    sharedPronunciationAudio.volume = 0;
+    sharedPronunciationAudio.src = SILENT_UNLOCK_WAV;
+    const p = sharedPronunciationAudio.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        mobileAudioUnlocked = true;
+      }).catch(() => {});
+    } else {
+      mobileAudioUnlocked = true;
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function speakOrStreamFallback(word, fallbackText, accent, isStale) {
   if (isStale()) return;
 
   const matchedVoice = pickVoice(accent);
-  if (matchedVoice) {
-    speakWithBrowserTTS(word, accent, matchedVoice);
+
+  // On Android when browser voices lack an accent match (common on mobile Chrome /
+  // Firefox / WebViews), play real UK/US cloud pronunciation synchronously on
+  // sharedPronunciationAudio first so UK & US sound distinctly authentic & reliable.
+  if (isAndroidBrowser && !matchedVoice) {
+    playFallbackAudioUrls(fallbackText, accent, isStale).then((played) => {
+      if (!played && !isStale() && "speechSynthesis" in window) {
+        speakWithBrowserTTS(fallbackText, accent, null, { isStale });
+      }
+    });
     return;
   }
 
-  const fallbackText = respellingText || word;
-  // When Web Speech API is available, go straight to on-device speech synthesis
-  // at 0ms instead of blocking on Google Translate's remote TTS endpoint.
   if ("speechSynthesis" in window) {
-    speakWithBrowserTTS(fallbackText, accent, null);
+    // Unlock sharedPronunciationAudio synchronously during this user gesture
+    // so if Android's TTS watchdog triggers 450ms later, fallback audio still plays.
+    if (isMobileDevice) ensureSharedAudioUnlockedSync();
+    const speakText = matchedVoice ? word : fallbackText;
+    speakWithBrowserTTS(speakText, accent, matchedVoice, {
+      isStale,
+      onFailure: () => {
+        if (!isStale()) {
+          playFallbackAudioUrls(fallbackText, accent, isStale);
+        }
+      },
+    });
     return;
   }
 
-  try {
-    await tryPlayAudio(googleTranslateTtsUrl(fallbackText), isStale);
-  } catch (err) {
-    if (!isStale()) {
-      console.warn(`Audio playback unavailable (${err.message}).`);
-    }
-  }
+  playFallbackAudioUrls(fallbackText, accent, isStale);
 }
 
 function playPronunciation(entry, accent) {
@@ -10425,8 +10850,7 @@ function playPronunciation(entry, accent) {
   playAudioChain(entry.word, accent, audioUrl, respelling);
 }
 
-// Preload dictionary audio clips on pointer hover / keyboard focus so clips
-// are ready in memory before the click lands.
+// Preload dictionary audio clips on pointer/touch/focus so clips are ready in memory.
 function preloadPronunciationButtonTarget(el) {
   if (!el) return;
   if (el.id === "pron-us-btn") {
@@ -10472,6 +10896,15 @@ document.addEventListener(
     if (btn) preloadPronunciationButtonTarget(btn);
   },
   { passive: true }
+);
+
+document.addEventListener(
+  "touchstart",
+  (e) => {
+    const btn = e.target.closest ? e.target.closest(PRON_BUTTON_SELECTOR) : null;
+    if (btn) preloadPronunciationButtonTarget(btn);
+  },
+  { passive: true, capture: true }
 );
 
 document.addEventListener("focusin", (e) => {
@@ -15075,6 +15508,7 @@ const sentToggleSentsBtn = document.getElementById("sent-toggle-sents-btn");
 const readingToggleDefsBtn = document.getElementById("reading-toggle-defs-btn");
 const readingToggleSentsBtn = document.getElementById("reading-toggle-sents-btn");
 const readingBookFilter = document.getElementById("reading-book-filter");
+const readingPageFilter = document.getElementById("reading-page-filter");
 const readingSearchInput = document.getElementById("reading-search-input");
 const readingItemsList = document.getElementById("reading-items-list");
 const readingPager = document.getElementById("reading-pager");
@@ -20640,10 +21074,42 @@ function toggleReadingPairReveal(pairId) {
   }, 200);
 }
 
+function parseReadingPageQuery(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  const cleaned = text.replace(/^(?:p\.?|pg\.?|page)\s*/i, "").trim();
+  const rangeMatch = cleaned.match(/^(\d+)\s*(?:-|–|—|to)\s*(\d+)$/i);
+  if (rangeMatch) {
+    const a = parseInt(rangeMatch[1], 10);
+    const b = parseInt(rangeMatch[2], 10);
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) {
+      return { start: Math.min(a, b), end: Math.max(a, b), raw: cleaned };
+    }
+  }
+  const singleMatch = cleaned.match(/^(\d+)$/);
+  if (singleMatch) {
+    const p = parseInt(singleMatch[1], 10);
+    if (Number.isFinite(p) && p > 0) {
+      return { start: p, end: p, raw: cleaned };
+    }
+  }
+  return null;
+}
+
+function entryMatchesPageQuery(entry, parsedPage) {
+  if (!entry || !parsedPage) return false;
+  const pStart = Number(entry.pageStart);
+  if (!Number.isFinite(pStart) || pStart <= 0) return false;
+  const pEnd = Number(resolvedPageEnd(entry)) || pStart;
+  return pStart <= parsedPage.end && pEnd >= parsedPage.start;
+}
+
 function getReadingItems() {
   const source = readingSourceFilter;
   const selectedBook = readingBookFilter?.value || "";
+  const pageQuery = parseReadingPageQuery(readingPageFilter?.value || "");
   const query = (readingSearchInput?.value || "").trim().toLowerCase();
+  const searchPageQuery = parseReadingPageQuery(query);
   const setsOn = typeof getSetsMode === "function" && getSetsMode();
 
   let wordEntries = [];
@@ -20671,7 +21137,7 @@ function getReadingItems() {
             return false;
           }
         }
-        return matchesReadingFilters(item, selectedBook, query);
+        return matchesReadingFilters(item, selectedBook, query, pageQuery, searchPageQuery);
       });
   } else {
     wordEntries = entries.slice().sort(compareEntriesForExport);
@@ -20693,19 +21159,25 @@ function getReadingItems() {
         if (!itemMatchesSetFilter("pairs", "pair", item.pair.id, readingSetFilters.pairs)) return false;
       }
     }
-    return matchesReadingFilters(item, selectedBook, query);
+    return matchesReadingFilters(item, selectedBook, query, pageQuery, searchPageQuery);
   });
 }
 
-function matchesReadingFilters(item, selectedBook, query) {
+function matchesReadingFilters(item, selectedBook, query, pageQuery = null, searchPageQuery = null) {
   if (item.kind === "entry") {
     const e = item.entry;
     if (selectedBook && e.bookTitle !== selectedBook) return false;
+    if (pageQuery && !entryMatchesPageQuery(e, pageQuery)) return false;
     if (!query) return true;
+    if (searchPageQuery && entryMatchesPageQuery(e, searchPageQuery)) return true;
     const { definitions } = getFilteredData(e);
+    const pageText = formatPageLabel(e.pageStart, e.pageEnd);
     const hay = [
       e.word,
       e.bookTitle,
+      pageText,
+      String(e.pageStart || ""),
+      String(resolvedPageEnd(e) || ""),
       ...definitions.map((d) => d.text),
       ...(e.sentences || []).map((s) => s.text || ""),
     ]
@@ -20722,12 +21194,27 @@ function matchesReadingFilters(item, selectedBook, query) {
     const matchBookB = infoB?.entry?.bookTitle === selectedBook;
     if (!matchBookA && !matchBookB) return false;
   }
+  if (pageQuery) {
+    const matchPageA = entryMatchesPageQuery(infoA?.entry, pageQuery);
+    const matchPageB = entryMatchesPageQuery(infoB?.entry, pageQuery);
+    if (!matchPageA && !matchPageB) return false;
+  }
   if (!query) return true;
+  if (
+    searchPageQuery &&
+    (entryMatchesPageQuery(infoA?.entry, searchPageQuery) || entryMatchesPageQuery(infoB?.entry, searchPageQuery))
+  ) {
+    return true;
+  }
+  const pageTextA = infoA?.entry ? formatPageLabel(infoA.entry.pageStart, infoA.entry.pageEnd) : "";
+  const pageTextB = infoB?.entry ? formatPageLabel(infoB.entry.pageStart, infoB.entry.pageEnd) : "";
   const hay = [
     pair.wordA,
     pair.wordB,
     pair.pairType,
     pair.nuanceNote,
+    pageTextA,
+    pageTextB,
     ...(pair.wordADefinitions || []),
     ...(pair.wordBDefinitions || []),
     ...(pair.wordASentences || []),
@@ -21127,6 +21614,11 @@ function renderReadingSection() {
     .map((item) => (item.kind === "entry" ? renderReadingEntryCardHtml(item.entry) : renderReadingPairCardHtml(item.pair)))
     .join("");
 
+  // Preload up to 8 visible entries' dictionary clips so mobile taps are instant
+  pageSlice.slice(0, 8).forEach((item) => {
+    if (item.kind === "entry") preloadEntryAudio(item.entry);
+  });
+
   renderReadingPager(currentReadingPage, totalPages);
 }
 
@@ -21167,6 +21659,14 @@ function initReadingSection() {
     currentReadingPage = 1;
     renderReadingSection();
   });
+
+  readingPageFilter?.addEventListener(
+    "input",
+    debounce(() => {
+      currentReadingPage = 1;
+      renderReadingSection();
+    }, 150)
+  );
 
   readingSearchInput?.addEventListener(
     "input",
