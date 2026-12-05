@@ -10265,23 +10265,26 @@ editModal.addEventListener("click", (e) => {
 /* ---------------------------------------------------------------------
    SPEECH SYNTHESIS & MOBILE-SAFE PRONUNCIATION ENGINE
    - American (US) & British (UK) pronunciation
-   - Synchronous user-gesture playback + Android TTS / Audio fallbacks
+   - Instant RAM-cached studio clips OR zero-wait synchronous TTS on mobile
+   - No silent-WAV AudioFocus stealing & no slow network voices on Android
 --------------------------------------------------------------------- */
 const isAndroidBrowser = /Android/i.test(navigator.userAgent || "");
 const isMobileDevice = isAndroidBrowser || /iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
-const SILENT_UNLOCK_WAV =
-  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
-// Reusable persistent HTMLAudioElement. Keeping one element unlocked on the
-// first user gesture allows reliable playback on Android Chrome / mobile even
-// across fallbacks where setTimeout callbacks run slightly later.
+// Reusable persistent HTMLAudioElement for cached studio clips & fallbacks.
 const sharedPronunciationAudio = new Audio();
 sharedPronunciationAudio.preload = "auto";
 sharedPronunciationAudio.setAttribute("referrerpolicy", "no-referrer");
-let mobileAudioUnlocked = false;
 let activeSpeechUtterance = null;
 let ttsWatchdogTimer = null;
 let ttsCancelDelayTimer = null;
+let abortCurrentSharedAudio = null;
+
+// Track whether window.speechSynthesis actually starts speaking on this device/browser.
+// If it genuinely fails twice in a row without ever succeeding, skip the watchdog wait
+// on future taps and stream fallback audio synchronously inside the tap gesture.
+let browserTtsHealth = "unknown"; // "unknown" | "working" | "broken"
+let browserTtsFailStreak = 0;
 
 function clearTtsTimers() {
   if (ttsWatchdogTimer) {
@@ -10303,45 +10306,24 @@ if ("speechSynthesis" in window) {
   window.speechSynthesis.onvoiceschanged = loadVoices;
 }
 
-function unlockPronunciationAudioOnGesture(e) {
-  if (mobileAudioUnlocked) return;
-  if ("speechSynthesis" in window) {
+function refreshVoicesOnGesture() {
+  if ("speechSynthesis" in window && !availableVoices.length) {
     loadVoices();
-  }
-  // If user is directly tapping a pronunciation button right now, let
-  // playAudioChain use sharedPronunciationAudio directly without racing it.
-  if (e?.target?.closest && e.target.closest(PRON_BUTTON_SELECTOR)) return;
-  try {
-    sharedPronunciationAudio.volume = 0;
-    sharedPronunciationAudio.src = SILENT_UNLOCK_WAV;
-    const p = sharedPronunciationAudio.play();
-    if (p && typeof p.then === "function") {
-      p.then(() => {
-        mobileAudioUnlocked = true;
-        try {
-          sharedPronunciationAudio.pause();
-          sharedPronunciationAudio.currentTime = 0;
-        } catch {
-          // non-fatal
-        }
-      }).catch(() => {});
-    } else {
-      mobileAudioUnlocked = true;
-    }
-  } catch {
-    // non-fatal
   }
 }
 
-document.addEventListener("pointerdown", unlockPronunciationAudioOnGesture, { capture: true, passive: true });
-document.addEventListener("keydown", unlockPronunciationAudioOnGesture, { capture: true, passive: true });
+document.addEventListener("pointerdown", refreshVoicesOnGesture, { capture: true, passive: true });
+document.addEventListener("keydown", refreshVoicesOnGesture, { capture: true, passive: true });
 
 // Prefer on-device (localService === true) voices so speech starts
-// instantaneously (~10ms) instead of stalling on remote server-streamed
-// voices. Falls back cleanly to remote voices if no local voice matches.
-function preferBestVoice(candidates) {
+// instantaneously (~10-40ms) instead of stalling on remote server-streamed
+// voices. On Android, never assign a localService === false network voice;
+// return null instead so utterance.lang delegates directly to Android's fast
+// native offline TextToSpeech engine.
+function preferBestVoice(candidates, { requireLocal = false } = {}) {
   if (!candidates.length) return null;
   const local = candidates.filter((v) => v.localService === true);
+  if (requireLocal && !local.length) return null;
   const pool = local.length ? local : candidates;
   const preferredHints = [
     "natural",
@@ -10373,13 +10355,15 @@ function pickVoice(accent) {
 
   const isUK = accent === "uk";
   const targetLang = isUK ? "en-gb" : "en-us";
+  const requireLocal = isAndroidBrowser;
 
   // Exact locale match first (Android often reports "en_GB" / "en_US").
   const exactMatches = availableVoices.filter((v) => {
     const norm = (v.lang || "").replace("_", "-").toLowerCase();
     return norm === targetLang || norm.startsWith(`${targetLang}-`);
   });
-  if (exactMatches.length) return preferBestVoice(exactMatches);
+  const exactBest = preferBestVoice(exactMatches, { requireLocal });
+  if (exactBest) return exactBest;
 
   // Android / OS engines sometimes expose locale inside the voice name
   // (e.g. "en-gb-x-rjs-local", "English (United Kingdom)", "British").
@@ -10390,10 +10374,11 @@ function pickVoice(accent) {
     const lname = (v.name || "").toLowerCase();
     return nameHints.some((hint) => lname.includes(hint));
   });
-  if (nameMatches.length) return preferBestVoice(nameMatches);
+  const nameBest = preferBestVoice(nameMatches, { requireLocal });
+  if (nameBest) return nameBest;
 
-  // On Android, don't force an opposite/generic voice object unless it matches
-  // the requested region — returning null lets us use regional TTS / audio fallback.
+  // On Android, returning null lets utterance.lang ("en-GB" / "en-US") invoke
+  // Android's fast built-in system TTS instead of a slow network voice or wrong accent.
   if (isAndroidBrowser) return null;
 
   const otherLang = isUK ? "en-us" : "en-gb";
@@ -10436,7 +10421,7 @@ function speakWithBrowserTTS(word, accent, voice = pickVoice(accent), { isStale 
   } else {
     utterance.lang = accent === "uk" ? "en-GB" : "en-US";
   }
-  utterance.rate = 0.92;
+  utterance.rate = 0.94;
   utterance.volume = Math.max(0, Math.min(1, getAppVolume() / 100));
 
   let started = false;
@@ -10445,6 +10430,10 @@ function speakWithBrowserTTS(word, accent, voice = pickVoice(accent), { isStale 
     if (handledFailure || started || isStale?.()) return;
     handledFailure = true;
     clearTtsTimers();
+    browserTtsFailStreak += 1;
+    if (browserTtsHealth !== "working" && browserTtsFailStreak >= 2) {
+      browserTtsHealth = "broken";
+    }
     try {
       synth.cancel();
     } catch {
@@ -10455,9 +10444,14 @@ function speakWithBrowserTTS(word, accent, voice = pickVoice(accent), { isStale 
 
   utterance.onstart = () => {
     started = true;
+    browserTtsHealth = "working";
+    browserTtsFailStreak = 0;
     clearTtsTimers();
   };
-  utterance.onerror = () => {
+  utterance.onerror = (ev) => {
+    const errCode = (ev?.error || "").toLowerCase();
+    // Legitimate interruption/cancellation from tapping another word is not a TTS failure.
+    if (errCode === "interrupted" || errCode === "canceled" || isStale?.()) return;
     triggerFallback();
   };
   utterance.onend = () => {
@@ -10468,15 +10462,15 @@ function speakWithBrowserTTS(word, accent, voice = pickVoice(accent), { isStale 
     if (isStale?.() || handledFailure) return;
     try {
       synth.speak(utterance);
-      // Watchdog: Android Chrome / WebViews sometimes swallow speechSynthesis.speak()
-      // silently (missing TTS engine or iframe TTS restriction). If it doesn't start
-      // within 450ms, seamlessly fall back to real accent audio.
+      // Watchdog: if an Android browser/WebView genuinely swallows speak() silently,
+      // fall back to audio cleanly. Once confirmed working, give a slightly wider margin.
       if (onFailure) {
+        const watchdogMs = browserTtsHealth === "working" ? 650 : 420;
         ttsWatchdogTimer = setTimeout(() => {
           if (!started && !isStale?.()) {
             triggerFallback();
           }
-        }, 450);
+        }, watchdogMs);
       }
     } catch {
       triggerFallback();
@@ -10484,9 +10478,9 @@ function speakWithBrowserTTS(word, accent, voice = pickVoice(accent), { isStale 
   };
 
   // Android Chromium drops speak() if called in the same tick as cancel().
-  // Only pause 50ms when cancel() actually ran; otherwise speak 100% synchronously.
+  // Only pause 40ms when cancel() actually ran; otherwise speak 100% synchronously.
   if (wasActive && isMobileDevice) {
-    ttsCancelDelayTimer = setTimeout(issueSpeak, 50);
+    ttsCancelDelayTimer = setTimeout(issueSpeak, 40);
   } else {
     issueSpeak();
   }
@@ -10504,7 +10498,7 @@ function youdaoTtsUrl(word, accent = "us") {
 }
 
 // Keep uncached remote clip wait ultra-short (280ms) on desktop so clicking
-// or pressing a shortcut NEVER stalls; mobile plays streams synchronously instead.
+// or pressing a shortcut NEVER stalls; mobile never waits on uncached network clips.
 const AUDIO_LOAD_TIMEOUT_MS = 280;
 const AUDIO_CLIP_CACHE_MAX = 150;
 
@@ -10515,6 +10509,14 @@ const failedAudioUrls = new Set();
 
 function stopActivePlaybackAudio() {
   clearTtsTimers();
+  if (abortCurrentSharedAudio) {
+    try {
+      abortCurrentSharedAudio();
+    } catch {
+      // non-fatal
+    }
+    abortCurrentSharedAudio = null;
+  }
   try {
     sharedPronunciationAudio.pause();
     sharedPronunciationAudio.currentTime = 0;
@@ -10570,9 +10572,8 @@ function preloadAudioUrl(url) {
       record.blobUrl = URL.createObjectURL(blob);
       record.status = "ready";
       return record;
-    } catch (fetchErr) {
-      // If CORS blocks fetch() bytes, mark uncached rather than failing permanently;
-      // sharedPronunciationAudio can still stream the URL directly without CORS.
+    } catch {
+      // If CORS/network temporarily fails, allow future retries.
       audioClipCache.delete(normalized);
       record.status = "error";
       return null;
@@ -10588,7 +10589,54 @@ function preloadEntryAudio(entry) {
   preloadAudioUrl(entry.phonetics.uk?.audio);
 }
 
-function playUrlOnSharedPlayer(url, isStaleFn) {
+function preloadPairAudio(pair) {
+  if (!pair) return;
+  const infoA = findRegisterWordInfo(pair.wordA);
+  const infoB = findRegisterWordInfo(pair.wordB);
+  const phA = pair.wordAPhonetics || infoA?.entry?.phonetics;
+  const phB = pair.wordBPhonetics || infoB?.entry?.phonetics;
+  if (phA) {
+    preloadAudioUrl(phA.us?.audio);
+    preloadAudioUrl(phA.uk?.audio);
+  }
+  if (phB) {
+    preloadAudioUrl(phB.us?.audio);
+    preloadAudioUrl(phB.uk?.audio);
+  }
+}
+
+let visiblePreloadTimer = null;
+function preloadVisibleEntriesAudio(items, limit = 6) {
+  if (!Array.isArray(items) || !items.length) return;
+  if (visiblePreloadTimer) {
+    clearTimeout(visiblePreloadTimer);
+    visiblePreloadTimer = null;
+  }
+  const slice = items.slice(0, limit);
+  visiblePreloadTimer = setTimeout(() => {
+    visiblePreloadTimer = null;
+    let idx = 0;
+    const step = () => {
+      if (idx >= slice.length) return;
+      const item = slice[idx++];
+      if (item?.kind === "pair" && item.pair) {
+        preloadPairAudio(item.pair);
+      } else if (item?.kind === "entry" && item.entry) {
+        preloadEntryAudio(item.entry);
+      } else if (item?.wordA && item?.wordB) {
+        preloadPairAudio(item);
+      } else if (item?.word) {
+        preloadEntryAudio(item);
+      }
+      if (idx < slice.length) {
+        setTimeout(step, 70);
+      }
+    };
+    step();
+  }, 60);
+}
+
+function playUrlOnSharedPlayer(url, isStaleFn, timeoutMs = 1500) {
   if (!url || isStaleFn?.()) return Promise.reject(new Error("cancelled"));
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -10598,20 +10646,36 @@ function playUrlOnSharedPlayer(url, isStaleFn) {
       sharedPronunciationAudio.removeEventListener("playing", onPlaying);
       sharedPronunciationAudio.removeEventListener("ended", onEnded);
       sharedPronunciationAudio.removeEventListener("error", onError);
-      if (loadTimer) clearTimeout(loadTimer);
+      if (loadTimer) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+      if (abortCurrentSharedAudio === abortPlayback) {
+        abortCurrentSharedAudio = null;
+      }
+    };
+    const abortPlayback = () => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(new Error("cancelled"));
+      }
     };
     const onPlaying = () => {
-      mobileAudioUnlocked = true;
       if (settled) return;
       settled = true;
-      if (loadTimer) clearTimeout(loadTimer);
+      if (loadTimer) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+      resolve();
     };
     const onEnded = () => {
       cleanup();
       if (!settled) {
         settled = true;
+        resolve();
       }
-      resolve();
     };
     const onError = () => {
       cleanup();
@@ -10621,6 +10685,7 @@ function playUrlOnSharedPlayer(url, isStaleFn) {
       }
     };
 
+    abortCurrentSharedAudio = abortPlayback;
     sharedPronunciationAudio.addEventListener("playing", onPlaying, { once: true });
     sharedPronunciationAudio.addEventListener("ended", onEnded, { once: true });
     sharedPronunciationAudio.addEventListener("error", onError, { once: true });
@@ -10644,16 +10709,18 @@ function playUrlOnSharedPlayer(url, isStaleFn) {
         settled = true;
         reject(new Error("stream timeout"));
       }
-    }, 2200);
+    }, timeoutMs);
 
     const playPromise = sharedPronunciationAudio.play();
     if (playPromise && typeof playPromise.then === "function") {
       playPromise
         .then(() => {
-          mobileAudioUnlocked = true;
           if (!settled) {
             settled = true;
-            if (loadTimer) clearTimeout(loadTimer);
+            if (loadTimer) {
+              clearTimeout(loadTimer);
+              loadTimer = null;
+            }
             resolve();
           }
         })
@@ -10665,28 +10732,36 @@ function playUrlOnSharedPlayer(url, isStaleFn) {
           }
         });
     } else {
-      mobileAudioUnlocked = true;
       settled = true;
-      if (loadTimer) clearTimeout(loadTimer);
+      if (loadTimer) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
       resolve();
     }
   });
 }
 
-async function playFallbackAudioUrls(fallbackText, accent, isStale) {
+async function playFallbackAudioUrls(fallbackText, accent, isStale, dictionaryAudioUrl = null) {
   const cleanText = String(fallbackText || "").trim();
-  if (!cleanText || isStale()) return false;
+  const normalizedDictUrl = normalizeAudioUrl(dictionaryAudioUrl);
+  if ((!cleanText && !normalizedDictUrl) || isStale()) return false;
 
-  const candidates = [googleTranslateTtsUrl(cleanText, accent)];
-  // For single words, Youdao provides distinct UK (1) and US (2) studio recordings
-  if (!/\s/.test(cleanText)) {
-    candidates.push(youdaoTtsUrl(cleanText, accent));
+  const candidates = [];
+  if (normalizedDictUrl && !failedAudioUrls.has(normalizedDictUrl)) {
+    candidates.push(normalizedDictUrl);
+  }
+  if (cleanText) {
+    candidates.push(googleTranslateTtsUrl(cleanText, accent));
+    if (!/\s/.test(cleanText)) {
+      candidates.push(youdaoTtsUrl(cleanText, accent));
+    }
   }
 
   for (const url of candidates) {
     if (isStale()) return false;
     try {
-      await playUrlOnSharedPlayer(url, isStale);
+      await playUrlOnSharedPlayer(url, isStale, 1500);
       return true;
     } catch {
       // try next fallback URL
@@ -10704,13 +10779,6 @@ async function tryPlayAudio(url, isStaleFn) {
   let record = audioClipCache.get(normalized);
   if (record?.status === "ready" && record.blobUrl) {
     await playUrlOnSharedPlayer(record.blobUrl, isStaleFn);
-    return;
-  }
-
-  // On mobile/Android, stream directly & synchronously inside the user gesture
-  // rather than awaiting fetch() (which loses transient user activation).
-  if (isMobileDevice) {
-    await playUrlOnSharedPlayer(normalized, isStaleFn);
     return;
   }
 
@@ -10758,89 +10826,69 @@ function playAudioChain(word, accent, dictionaryAudioUrl, respellingText = "") {
   const isStale = () => myToken !== pronunciationPlaybackToken;
   const fallbackText = respellingText || word;
 
-  // Immediately stop any previous audio or speech before starting the new word.
+  // Immediately stop any previous audio before starting the new word.
   stopActivePlaybackAudio();
 
   const normalizedUrl = normalizeAudioUrl(dictionaryAudioUrl);
   const cachedReady = normalizedUrl && audioClipCache.get(normalizedUrl);
+
+  // 1. Already-cached studio clip in RAM -> truly instantaneous (~5ms) on both mobile & desktop.
   if (cachedReady?.status === "ready" && cachedReady.blobUrl) {
     if ("speechSynthesis" in window) {
       const synth = window.speechSynthesis;
       if (synth.speaking || synth.pending) synth.cancel();
     }
     playUrlOnSharedPlayer(cachedReady.blobUrl, isStale).catch(() => {
-      if (!isStale()) speakOrStreamFallback(word, fallbackText, accent, isStale);
+      if (!isStale()) speakOrStreamFallback(word, fallbackText, accent, isStale, normalizedUrl);
     });
     return;
   }
 
-  // Keep user gesture 100% synchronous on click!
+  // 2. On mobile/Android, NEVER block the tap waiting for an uncached network MP3.
+  //    Preload the studio clip quietly in the background for subsequent taps and
+  //    speak IMMEDIATELY (~20ms) inside the tap's synchronous user gesture.
+  if (isMobileDevice) {
+    if (normalizedUrl && !failedAudioUrls.has(normalizedUrl)) {
+      preloadAudioUrl(normalizedUrl);
+    }
+    speakOrStreamFallback(word, fallbackText, accent, isStale, normalizedUrl);
+    return;
+  }
+
+  // 3. On desktop, wait up to 280ms for cached/hovered clip, else fall back cleanly.
   if (normalizedUrl && !failedAudioUrls.has(normalizedUrl)) {
     if ("speechSynthesis" in window) {
       const synth = window.speechSynthesis;
       if (synth.speaking || synth.pending) synth.cancel();
     }
     tryPlayAudio(normalizedUrl, isStale).catch(() => {
-      if (!isStale()) speakOrStreamFallback(word, fallbackText, accent, isStale);
+      if (!isStale()) speakOrStreamFallback(word, fallbackText, accent, isStale, normalizedUrl);
     });
     return;
   }
 
-  speakOrStreamFallback(word, fallbackText, accent, isStale);
+  speakOrStreamFallback(word, fallbackText, accent, isStale, normalizedUrl);
 }
 
-function ensureSharedAudioUnlockedSync() {
-  if (mobileAudioUnlocked) return;
-  try {
-    sharedPronunciationAudio.volume = 0;
-    sharedPronunciationAudio.src = SILENT_UNLOCK_WAV;
-    const p = sharedPronunciationAudio.play();
-    if (p && typeof p.then === "function") {
-      p.then(() => {
-        mobileAudioUnlocked = true;
-      }).catch(() => {});
-    } else {
-      mobileAudioUnlocked = true;
-    }
-  } catch {
-    // non-fatal
-  }
-}
-
-function speakOrStreamFallback(word, fallbackText, accent, isStale) {
+function speakOrStreamFallback(word, fallbackText, accent, isStale, dictionaryAudioUrl = null) {
   if (isStale()) return;
 
-  const matchedVoice = pickVoice(accent);
-
-  // On Android when browser voices lack an accent match (common on mobile Chrome /
-  // Firefox / WebViews), play real UK/US cloud pronunciation synchronously on
-  // sharedPronunciationAudio first so UK & US sound distinctly authentic & reliable.
-  if (isAndroidBrowser && !matchedVoice) {
-    playFallbackAudioUrls(fallbackText, accent, isStale).then((played) => {
-      if (!played && !isStale() && "speechSynthesis" in window) {
-        speakWithBrowserTTS(fallbackText, accent, null, { isStale });
-      }
-    });
-    return;
-  }
-
-  if ("speechSynthesis" in window) {
-    // Unlock sharedPronunciationAudio synchronously during this user gesture
-    // so if Android's TTS watchdog triggers 450ms later, fallback audio still plays.
-    if (isMobileDevice) ensureSharedAudioUnlockedSync();
-    const speakText = matchedVoice ? word : fallbackText;
+  if ("speechSynthesis" in window && browserTtsHealth !== "broken") {
+    const matchedVoice = pickVoice(accent);
+    // On Android, always pass the real word to native TTS (avoid robotic AI respellings).
+    const speakText = matchedVoice || isAndroidBrowser ? word || fallbackText : fallbackText;
     speakWithBrowserTTS(speakText, accent, matchedVoice, {
       isStale,
       onFailure: () => {
         if (!isStale()) {
-          playFallbackAudioUrls(fallbackText, accent, isStale);
+          playFallbackAudioUrls(word || fallbackText, accent, isStale, dictionaryAudioUrl);
         }
       },
     });
     return;
   }
 
-  playFallbackAudioUrls(fallbackText, accent, isStale);
+  playFallbackAudioUrls(word || fallbackText, accent, isStale, dictionaryAudioUrl);
 }
 
 function playPronunciation(entry, accent) {
@@ -11942,6 +11990,7 @@ function renderTableInner() {
     renderFlatTable(pageSlice);
   }
 
+  preloadVisibleEntriesAudio(pageSlice, 6);
   renderTablePager(currentTablePage, totalPages);
 }
 
@@ -15886,6 +15935,8 @@ function renderSentencesSection() {
         </article>`;
     })
     .join("");
+
+  preloadVisibleEntriesAudio(filtered, 6);
 }
 
 function addSentenceToEntry(entryId, sentenceText, source = "manual") {
@@ -18867,6 +18918,8 @@ function renderDifficultSection() {
       `;
     })
     .join("");
+
+  preloadVisibleEntriesAudio(combined, 6);
 }
 
 function initGlobalLayoutAndPairAppearanceControls() {
@@ -20554,6 +20607,8 @@ function renderPairsList() {
       `;
     })
     .join("");
+
+  preloadVisibleEntriesAudio(filtered, 6);
 }
 
 function refreshWordPairsUI() {
@@ -21614,10 +21669,8 @@ function renderReadingSection() {
     .map((item) => (item.kind === "entry" ? renderReadingEntryCardHtml(item.entry) : renderReadingPairCardHtml(item.pair)))
     .join("");
 
-  // Preload up to 8 visible entries' dictionary clips so mobile taps are instant
-  pageSlice.slice(0, 8).forEach((item) => {
-    if (item.kind === "entry") preloadEntryAudio(item.entry);
-  });
+  // Staggered background preload for top 6 visible entries so RAM-cached studio clips are ready without saturating mobile data
+  preloadVisibleEntriesAudio(pageSlice, 6);
 
   renderReadingPager(currentReadingPage, totalPages);
 }
